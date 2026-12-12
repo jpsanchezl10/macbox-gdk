@@ -931,6 +931,20 @@ unsafe fn instruction_bytes(at: usize) -> String {
     hex.join(" ")
 }
 
+/// Up to 32 bytes immediately before an exception address, without reading
+/// outside the code's current page. Useful for seeing the call, test and
+/// branch preceding a title assertion. These bytes are diagnostic context,
+/// not an instruction-aligned disassembly.
+///
+/// # Safety
+/// `at` points into a readable code page.
+unsafe fn preceding_instruction_bytes(at: usize) -> String {
+    let n = (at & 0xfff).min(32);
+    // SAFETY: the previous `n` bytes remain inside the same readable page.
+    let bytes = unsafe { std::slice::from_raw_parts((at - n) as *const u8, n) };
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+}
+
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
@@ -1022,8 +1036,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
         // SAFETY: a live MSVC throw.
         format!(" (C++ {} thrown)", unsafe { thrown(&p) })
-    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
+    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION
+        || code == EXCEPTION_PRIV_INSTRUCTION
+        || code == EXCEPTION_BREAKPOINT
+    {
+        // SAFETY: `at` points into the code page where the exception occurred.
         format!(" (code {})", unsafe { instruction_bytes(at) })
     } else {
         String::new()
@@ -1043,6 +1060,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if code == EXCEPTION_BREAKPOINT {
+        // SAFETY: the trap address is in the code page the title executed.
+        line(format!(
+            "  code before breakpoint (up to 32 bytes): {}",
+            unsafe { preceding_instruction_bytes(at) }
+        ));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -2215,6 +2239,8 @@ mod tests {
             page.copy_from_nonoverlapping(code.as_ptr(), code.len());
             let whole = "0f 01 fd 48 89 c1 90 90 90 90 90 90 90 90 90";
             assert_eq!(instruction_bytes(page as usize), whole);
+            assert_eq!(preceding_instruction_bytes(page as usize), "");
+            assert_eq!(preceding_instruction_bytes(page.add(3) as usize), "0f 01 fd");
             // The page's last three bytes: rdpru, and nothing read after it.
             let end = page.add(0x1000 - 3);
             end.copy_from_nonoverlapping(code.as_ptr(), 3);
