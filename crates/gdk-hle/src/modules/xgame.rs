@@ -60,7 +60,18 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 extern "system" fn title_id(_: This, out: *mut u32) -> HRESULT {
-    put(out, runtime::title().id)
+    let id = runtime::title().id;
+    if id == 0 {
+        // A missing MicrosoftGame.config produces this value. Log the actual
+        // runtime query once so crash triage can distinguish a missing
+        // manifest from unrelated title startup assertions.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("title queried a zero TitleId (check MicrosoftGame.config)");
+        }
+    }
+    put(out, id)
 }
 
 /// As documented: the title ends (suspended first, as on any end) and the
