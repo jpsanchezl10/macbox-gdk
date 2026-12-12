@@ -169,10 +169,28 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // A missing or unreadable manifest leaves id 0 and no storage quota.
+    // Report it explicitly: an otherwise successful image load can still
+    // trigger a title assertion when its identity or storage is unavailable.
+    let manifest_path = title_dir.join("MicrosoftGame.config");
+    let manifest = match std::fs::read_to_string(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            tracing::warn!(
+                path = %manifest_path.display(),
+                %error,
+                "title manifest unavailable; title id and storage quota will default to zero"
+            );
+            String::new()
+        }
+    };
     let title = gdk_hle::runtime::Title::from_manifest(&manifest);
+    if !manifest.is_empty() && title.id == 0 {
+        tracing::warn!(
+            path = %manifest_path.display(),
+            "title manifest has no valid nonzero TitleId; title metadata may be incomplete"
+        );
+    }
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
