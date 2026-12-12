@@ -67,6 +67,11 @@ pub(crate) fn run_fatal_exit_hook() {
 /// Read before installing the exception handler.
 static LOG_FIRST_CHANCE_BREAKPOINTS: AtomicBool = AtomicBool::new(false);
 
+/// Opt-in diagnostic snapshot of the memory addressed by RSI when a title
+/// executes a breakpoint. Disabled by default because process memory may
+/// contain sensitive data.
+static SNAPSHOT_BREAKPOINT_RSI: AtomicBool = AtomicBool::new(false);
+
 /// Diagnostics: title `int3` asserts to step over and resume, the way a
 /// debugger continues past one, to see how far init gets. Their RVAs in
 /// the title image, from `MACBOX_SKIP_TITLE_INT3=1000,...`.
@@ -386,6 +391,10 @@ pub fn report_crashes() {
     LOG_FIRST_CHANCE_BREAKPOINTS.store(
         cfg!(feature = "diagnostics")
             && std::env::var_os("MACBOX_CRASH_BREAKPOINTS").is_some_and(|value| value == "1"),
+        Ordering::Relaxed,
+    );
+    SNAPSHOT_BREAKPOINT_RSI.store(
+        std::env::var_os("MACBOX_CRASH_RSI").is_some_and(|value| value == "1"),
         Ordering::Relaxed,
     );
     #[cfg(feature = "diagnostics")]
@@ -945,6 +954,37 @@ unsafe fn preceding_instruction_bytes(at: usize) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
 
+/// Read up to 32 bytes at a register address without dereferencing an
+/// arbitrary pointer in the crash handler. Failed reads are reported as
+/// unavailable rather than causing a second access violation.
+fn breakpoint_register_bytes(address: usize) -> Option<String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if address == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    let mut read = 0usize;
+    // SAFETY: ReadProcessMemory validates the address in the current process;
+    // the output buffer is writable and the requested size is its full length.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const std::ffi::c_void,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut read,
+        )
+    };
+    if ok == 0 || read != bytes.len() {
+        return None;
+    }
+    Some(
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+    )
+}
+
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
@@ -1089,6 +1129,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    if code == EXCEPTION_BREAKPOINT && SNAPSHOT_BREAKPOINT_RSI.load(Ordering::Relaxed) {
+        let address = context.Rsi as usize;
+        match breakpoint_register_bytes(address) {
+            Some(bytes) => line(format!("  RSI memory {address:#x} (+0x00..+0x1f): {bytes}")),
+            None => line(format!("  RSI memory {address:#x}: unavailable")),
+        }
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
