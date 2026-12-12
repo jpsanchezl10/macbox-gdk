@@ -30,7 +30,7 @@ def section_for_rva(stream, rva, file_size):
     if pe_offset > file_size - 24:
         raise ValueError("invalid PE header offset")
     stream.seek(pe_offset)
-    if read_exact(stream, 4) != b"PE\\0\\0":
+    if read_exact(stream, 4) != b"PE\0\0":
         raise ValueError("missing PE signature")
     coff = read_exact(stream, 20)
     sections = struct.unpack_from("<H", coff, 2)[0]
@@ -41,7 +41,7 @@ def section_for_rva(stream, rva, file_size):
     stream.seek(table_at)
     for _ in range(sections):
         sec = read_exact(stream, 40)
-        name = sec[:8].rstrip(b"\\0").decode("utf-8", errors="replace")
+        name = sec[:8].rstrip(b"\0").decode("utf-8", errors="replace")
         virtual_size, virtual_rva, raw_size, raw_offset = struct.unpack_from("<IIII", sec, 8)
         delta = rva - virtual_rva
         if 0 <= delta < max(virtual_size, raw_size):
@@ -59,7 +59,7 @@ def show(stream, rva, before, after, file_size):
     stream.seek(start)
     blob = stream.read(end - start)
     pivot = offset - start
-    print(f"\\nRVA {rva:#x}: section {name}, file offset {offset:#x}")
+    print(f"\nRVA {rva:#x}: section {name}, file offset {offset:#x}")
     print(f"  before: {blob[:pivot].hex(' ')}")
     print(f"  at:     {blob[pivot:pivot + 16].hex(' ')}")
     print(f"  after:  {blob[pivot + 16:].hex(' ')}")
@@ -84,7 +84,7 @@ def main():
             for rva in args.rva:
                 show(stream, rva, args.before, args.after, file_size)
     except (OSError, ValueError, struct.error) as error:
-        parser.exit(1, f"PE inspection failed: {error}\\n")
+        parser.exit(1, f"PE inspection failed: {error}\n")
 
 
 if __name__ == "__main__":
