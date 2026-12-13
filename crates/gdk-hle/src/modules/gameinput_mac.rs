@@ -1056,7 +1056,8 @@ impl ControllerSource {
 }
 
 /// Launcher defaults to auto; allow an explicit backend for controller debugging.
-/// The selection is fixed for the process so a title's device identity is stable.
+/// The configured priority is fixed for the process; auto mode can still
+/// fall back if the native controller becomes unavailable.
 pub(super) fn controller_source() -> ControllerSource {
     use std::sync::OnceLock;
     static SOURCE: OnceLock<ControllerSource> = OnceLock::new();

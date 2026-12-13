@@ -147,7 +147,7 @@ still permits Wine/XInput; its mapping may depend on Wine/SDL.
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
-A Wine built without SDL2 (on macOS, only the IOHID bus) lists a DualSense as a plain HID gamepad, and XInput then has no pad. MacBox reads DualSense and DualSense Edge pads through HID itself in that case: an XInput slot with no pad takes the next such pad (cross A, circle B, square X, triangle Y, options Menu, create and the touchpad View; no rumble). `MACBOX_HID_PADS=0` turns this off.
+A Wine build without SDL2 can expose a DualSense as a plain HID gamepad instead of an XInput pad. MacBox's direct DualSense/Edge HID reader then supplies the Xbox-compatible buttons, sticks, and triggers without Wine's XInput remapping. In auto mode it is tried after native GameController and before Wine/XInput; `MACBOX_HID_PADS=0` disables direct HID scanning. Its input reports support USB and Bluetooth, but not rumble output.
 
 When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad:
 - **Left stick:** `W` / `A` / `S` / `D`
