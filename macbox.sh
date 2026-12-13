@@ -80,6 +80,9 @@ Logging & Debugging:
   --quiet                         Shorthand for --stats 0 --log error
   --mute                          Silence the title's audio output, e.g. for automated runs
                                   (MACBOX_MUTE=1)
+  --gpu-debug                     Auto-capture bounded GPU snapshots and session logs from launch
+                                  Saved under ~/Library/Logs/macbox-gdk/graphics-debug/
+                                  Does not change frame generation; --fg/--no-fg still work
   --diagnostics                   Build with the diagnostics Cargo feature
   --dry-run                       Print resolved env vars and command without launching
 EOF
@@ -157,6 +160,8 @@ PRESET=""
 CONSOLE=""
 EXECUTE=1
 DRY_RUN=0
+DEBUG_CAPTURE=0
+DEBUG_BUNDLE=""
 
 ENV_GPU=""
 ENV_WINDOW=""
@@ -472,6 +477,8 @@ while [ $# -gt 0 ]; do
             ENV_STEER_RAMP="1"; shift ;;
         --diagnostics)
             ENV_DIAGNOSTICS="1"; shift ;;
+        --gpu-debug|--graphics-debug)
+            DEBUG_CAPTURE=1; shift ;;
         --prewarm)
             ENV_PREWARM="1"; shift ;;
         --mute)
@@ -520,6 +527,42 @@ else
     echo "macbox: using preset '$PRESET'"
 fi
 echo "macbox: controls: click window to capture mouse, F8 to release, WASD move, Space jump, Shift sprint"
+
+if [ "$DEBUG_CAPTURE" -eq 1 ]; then
+    # Every launch receives its own folder. Keep it outside the repository,
+    # alongside other runtime data; never overwrite a previous session.
+    DEBUG_BUNDLE="${MACBOX_GPU_DEBUG_DIR:-$HOME/Library/Logs/macbox-gdk/graphics-debug/session-$(date +%Y%m%d-%H%M%S)-$}"
+    export MACBOX_SNAP_DIR="Z:$(printf '%s' "$DEBUG_BUNDLE" | tr '/' '\\')"
+    MACBOX_SNAP_AUTO_EVERY="${MACBOX_SNAP_AUTO_EVERY:-450}"
+    MACBOX_SNAP_AUTO_AFTER="${MACBOX_SNAP_AUTO_AFTER:-90}"
+    MACBOX_SNAP_AUTO_MAX="${MACBOX_SNAP_AUTO_MAX:-48}"
+    MACBOX_SNAP_PIPES="${MACBOX_SNAP_PIPES:-cs:}"
+    MACBOX_SNAP_TRACE="${MACBOX_SNAP_TRACE:-shadow,rg11,used}"
+    MACBOX_METAL_FRAME_TRACE="${MACBOX_METAL_FRAME_TRACE:-1}"
+    export MACBOX_SNAP_AUTO_EVERY MACBOX_SNAP_AUTO_AFTER MACBOX_SNAP_AUTO_MAX
+    export MACBOX_SNAP_PIPES MACBOX_SNAP_TRACE MACBOX_METAL_FRAME_TRACE
+    [ -n "$ENV_STATS" ] || ENV_STATS=2
+    [ -n "$ENV_LOG" ] || ENV_LOG=info
+    if [ "$DRY_RUN" -eq 0 ]; then
+        mkdir -p "$DEBUG_BUNDLE"
+        {
+            printf 'MacBox automatic graphics-debug session\n'
+            printf 'Created: %s\n' "$(date)"
+            printf 'Snapshot folder: %s\n' "$DEBUG_BUNDLE"
+            printf 'Capture cadence: every %s presents, after %s, maximum %s automatic captures\n' \
+                "$MACBOX_SNAP_AUTO_EVERY" "$MACBOX_SNAP_AUTO_AFTER" "$MACBOX_SNAP_AUTO_MAX"
+            printf 'Matched shader passes: %s\n' "$MACBOX_SNAP_PIPES"
+            printf 'Capture trace: %s\n' "$MACBOX_SNAP_TRACE"
+            printf 'session.log contains runtime diagnostics; metal-snap-* folders contain GPU snapshots.\n'
+            printf 'No gameplay video or full-frame replay is recorded by this option.\n'
+            printf 'Logs and captures may contain game content or local paths; review before sharing.\n'
+        } > "$DEBUG_BUNDLE/README.txt"
+        echo "macbox: graphics debugging enabled at launch"
+        echo "macbox: graphics evidence -> $DEBUG_BUNDLE"
+    else
+        echo "macbox: dry-run graphics debug bundle -> $DEBUG_BUNDLE"
+    fi
+fi
 
 export_if_set() {
     if [ -n "$2" ]; then
@@ -598,6 +641,20 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
+
+if [ "$DEBUG_CAPTURE" -eq 1 ]; then
+    # tee the complete session into the same folder as the periodic snapshots.
+    # The Bash wrapper preserves the game's exit status via pipefail.
+    if [ "$EXECUTE" -eq 1 ] && [ -n "$CONSOLE" ]; then
+        exec /bin/bash "$ROOT/tools/macos/gpu-debug-run.sh" "$DEBUG_BUNDLE" "$ROOT/tools/macos/run.sh" run --execute --console "$CONSOLE" "$TARGET_EXE" "$@"
+    elif [ "$EXECUTE" -eq 1 ]; then
+        exec /bin/bash "$ROOT/tools/macos/gpu-debug-run.sh" "$DEBUG_BUNDLE" "$ROOT/tools/macos/run.sh" run --execute "$TARGET_EXE" "$@"
+    elif [ -n "$CONSOLE" ]; then
+        exec /bin/bash "$ROOT/tools/macos/gpu-debug-run.sh" "$DEBUG_BUNDLE" "$ROOT/tools/macos/run.sh" run --console "$CONSOLE" "$TARGET_EXE" "$@"
+    else
+        exec /bin/bash "$ROOT/tools/macos/gpu-debug-run.sh" "$DEBUG_BUNDLE" "$ROOT/tools/macos/run.sh" run "$TARGET_EXE" "$@"
+    fi
+fi
 
 if [ "$EXECUTE" -eq 1 ] && [ -n "$CONSOLE" ]; then
     exec sh "$ROOT/tools/macos/run.sh" run --execute --console "$CONSOLE" "$TARGET_EXE" "$@"
