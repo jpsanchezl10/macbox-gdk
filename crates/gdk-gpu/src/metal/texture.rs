@@ -5227,7 +5227,12 @@ mod tests {
             done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         });
         assert!(queued(&t), "upload request after the drain must remain queued");
-        assert_eq!(drain_untried().len(), 1);
+        let drained = drain_untried();
+        assert_eq!(
+            drained.iter().filter(|entry| Arc::ptr_eq(entry, &t)).count(),
+            1,
+            "the late request must be preserved exactly once"
+        );
         test_done(&t);
     }
 
