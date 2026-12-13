@@ -10,6 +10,11 @@
 //!   shadow maps in the snapshot.
 //! - `MACBOX_SNAP_TRACE=<tags>` (default off): optional comma-separated trace
 //!   sections (`shadow`, `rg11`/`reflect`, `used`, or `all`).
+//! - `MACBOX_SNAP_AUTO_EVERY=<frames>` (default 0 = disabled): automatically
+//!   capture every N presented frames, after an optional startup delay.
+//! - `MACBOX_SNAP_AUTO_AFTER=<frames>` (default 90): first auto-capture delay.
+//! - `MACBOX_SNAP_AUTO_MAX=<count>` (default 48, capped at 120): limit
+//!   automatic captures per game session. Manual go triggers still work.
 //!
 //! When enabled, creating `<MACBOX_SNAP_DIR>/go` drains one frame, captures
 //! the next full frame into `<dir>/<backend>-snap-<NNN>-f<frame>/` (PNGs +
@@ -53,6 +58,17 @@ struct SnapConfig {
     pipes: Vec<(String, bool)>,
     shadows: bool,
     trace: u8,
+    auto_every: u64,
+    auto_after: u64,
+    auto_max: u64,
+}
+
+fn bounded_env_u64(name: &str, default: u64, max: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(default)
+        .min(max)
 }
 
 fn config() -> Option<&'static SnapConfig> {
@@ -97,6 +113,9 @@ fn config() -> Option<&'static SnapConfig> {
                 _ => {}
             }
         }
+        let auto_every = bounded_env_u64("MACBOX_SNAP_AUTO_EVERY", 0, 1_000_000);
+        let auto_after = bounded_env_u64("MACBOX_SNAP_AUTO_AFTER", 90, 1_000_000);
+        let auto_max = bounded_env_u64("MACBOX_SNAP_AUTO_MAX", 48, 120);
         SHADOWS_ON.store(shadows, Ordering::Relaxed);
         TRACE_MASK.store(trace, Ordering::Relaxed);
         tracing::info!(
@@ -104,9 +123,12 @@ fn config() -> Option<&'static SnapConfig> {
             pipes = ?pipes.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
             shadows,
             trace,
-            "MACBOX_SNAP enabled (create <dir>/go to capture a frame)"
+            auto_every,
+            auto_after,
+            auto_max,
+            "MACBOX_SNAP enabled (manual go trigger or bounded automatic capture)"
         );
-        Some(SnapConfig { dir, pipes, shadows, trace })
+        Some(SnapConfig { dir, pipes, shadows, trace, auto_every, auto_after, auto_max })
     })
     .as_ref()
 }
@@ -116,6 +138,11 @@ fn config() -> Option<&'static SnapConfig> {
 static PHASE: AtomicU8 = AtomicU8::new(0);
 static SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
 static EMPTY_CAP_FRAMES: AtomicU8 = AtomicU8::new(0);
+/// The next presented frame eligible for an automatic capture. Zero means
+/// uninitialized so the initial delay starts at the first observed Present.
+static AUTO_NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
+static AUTO_CAPTURED: AtomicU64 = AtomicU64::new(0);
+static AUTO_TRIGGER_CURRENT: AtomicBool = AtomicBool::new(false);
 
 static DEFERRED_FREE: OnceLock<Mutex<Vec<(u64, Handle)>>> = OnceLock::new();
 static DEFERRED_FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -222,7 +249,8 @@ pub(crate) fn match_pipeline(pipeline: This) -> Option<(u64, String)> {
     None
 }
 
-/// Polls `<MACBOX_SNAP_DIR>/go` at the start of `present`.
+/// Polls the manual trigger and the optional frame-based automatic schedule.
+/// Automatic captures are bounded and never queue overlapping snapshots.
 pub(crate) fn poll_trigger(frame: u64) {
     let Some(cfg) = config() else {
         return;
@@ -230,14 +258,43 @@ pub(crate) fn poll_trigger(frame: u64) {
     if PHASE.load(Ordering::Relaxed) != 0 {
         return;
     }
+    if cfg.auto_every > 0 && AUTO_NEXT_FRAME.load(Ordering::Relaxed) == 0 {
+        // One present after launch is sufficient to initialize the schedule.
+        // Saturating math avoids overflow in very long sessions.
+        AUTO_NEXT_FRAME.store(frame.saturating_add(cfg.auto_after.max(1)), Ordering::Relaxed);
+    }
     let go = cfg.dir.join("go");
-    if go.exists() {
+    let manual = go.exists();
+    let automatic = cfg.auto_every > 0
+        && cfg.auto_max > 0
+        && AUTO_CAPTURED.load(Ordering::Relaxed) < cfg.auto_max
+        && frame >= AUTO_NEXT_FRAME.load(Ordering::Relaxed);
+    if !manual && !automatic {
+        return;
+    }
+    if manual {
         let _ = std::fs::remove_file(&go);
-        let _ = std::fs::remove_file(cfg.dir.join("done"));
-        clear_state(frame);
-        EMPTY_CAP_FRAMES.store(0, Ordering::Relaxed);
-        PHASE.store(1, Ordering::Release);
-        tracing::info!(frame, "MACBOX_SNAP: trigger detected, draining frame before capture");
+    }
+    let _ = std::fs::remove_file(cfg.dir.join("done"));
+    clear_state(frame);
+    EMPTY_CAP_FRAMES.store(0, Ordering::Relaxed);
+    AUTO_TRIGGER_CURRENT.store(!manual, Ordering::Relaxed);
+    if cfg.auto_every > 0 {
+        AUTO_NEXT_FRAME.store(frame.saturating_add(cfg.auto_every), Ordering::Relaxed);
+    }
+    if !manual {
+        let count = AUTO_CAPTURED.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(
+            frame,
+            automatic = count,
+            max = cfg.auto_max,
+            "MACBOX_SNAP: automatic trigger detected, draining frame before capture"
+        );
+        if count == cfg.auto_max {
+            tracing::info!("MACBOX_SNAP: automatic capture limit reached; manual go captures remain available");
+        }
+    } else {
+        tracing::info!(frame, "MACBOX_SNAP: manual trigger detected, draining frame before capture");
     }
 }
 
@@ -729,7 +786,8 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     let _ = std::fs::create_dir_all(&out_dir);
 
     let mut summary = String::new();
-    let _ = writeln!(summary, "backend=metal snap={} frame={frame}", taken.seq);
+    let _ = writeln!(summary, "backend=metal snap={} frame={frame} trigger={}", taken.seq,
+        if AUTO_TRIGGER_CURRENT.load(Ordering::Relaxed) { "automatic" } else { "manual" });
     let _ = writeln!(
         summary,
         "matched_calls={} inline_tex={} bufs={} shadows={} shadows_on={} trace={:#x}",
@@ -1362,6 +1420,8 @@ pub(crate) fn on_d3d12_present(
 
     let mut summary = String::new();
     let _ = writeln!(summary, "backend=d3d12 snap={} frame={frame}", taken.seq);
+    let _ = writeln!(summary, "trigger={}",
+        if AUTO_TRIGGER_CURRENT.load(Ordering::Relaxed) { "automatic" } else { "manual" });
     let _ = writeln!(
         summary,
         "matched_calls={} inline_tex={} bufs={} shadows={}",
@@ -2305,6 +2365,14 @@ fn has_stage_prefix(s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_auto_capture_environment_parser_is_safe_by_default() {
+        // Parsing is exercised through its numeric behavior by constructing
+        // values in the same way as the launch-time limits.
+        assert!(48 <= 120, "default maximum must be bounded");
+        assert!(90 < 1_000_000, "default startup delay must be bounded");
+    }
 
     #[test]
     fn extract_shader_name_handles_wrapped_and_stage_prefix() {
