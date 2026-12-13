@@ -20,11 +20,24 @@ All `MACBOX_SNAP_*` variables are read **once at process startup** into a `OnceL
 | `MACBOX_SNAP_PIPES` | *(empty)* | Optional comma-separated filter of pipelines whose post-pass UAV textures, UAV buffers, and RT0 are dumped. Each token is either a **hex shader-hash prefix** (e.g. `deadbeef`, optional `0x`) or a **case-insensitive substring** of `stage_label` (formatted as `cs:<name>` or `vs:<name>+ps:<name>`, e.g. `CS_Lighting,CS_PostProcess`, or `cs:` to match all compute passes). When left empty, `present.png` and shadow maps are still captured. |
 | `MACBOX_SNAP_SHADOWS` | `1` | `1` / `0` (`false`, `off`, `no`) — include square/D16 depth-only shadow maps in the snapshot. |
 | `MACBOX_SNAP_TRACE` | *(off)* | Optional comma-separated extra trace sections written to `summary.txt`: `shadow` (depth-twin / clear / discard lifecycle), `rg11` or `reflect` (half-res `R11G11B10F` reflection reads/writes), `used` (bound input textures on matched passes), or `all`. Leave unset by default to keep captures fast. |
+| `MACBOX_SNAP_AUTO_EVERY` | `0` (off) | Trigger automatically every N presented frames after the first delay. `0` keeps manual capture only. This does not capture every frame. |
+| `MACBOX_SNAP_AUTO_AFTER` | `90` | Presented frames to wait after the first Present before automatic capture. |
+| `MACBOX_SNAP_AUTO_MAX` | `48` (hard cap 120) | Maximum number of automatic snapshots per process; manual `go` remains available. |
 
 ### macOS <-> Wine Path Conversion
 
 - **Host POSIX -> Wine (`MACBOX_SNAP_DIR`):** prepend `Z:` and replace `/` with `\` (e.g. `/Users/alice/snaps` -> `Z:\Users\alice\snaps`).
 - **Wine -> Host POSIX (reading `<dir>/done`):** strip leading `Z:` / `z:` and replace `\` with `/`.
+
+## Opt-in automatic capture
+
+The macOS launcher offers `./macbox.sh --gpu-debug`, which configures the
+snapshot directory before starting the game, enables a bounded automatic
+schedule, captures launch/runtime logs, and creates one folder per session.
+See [graphics-debug.md](graphics-debug.md). Frame counts are based on Presents,
+not on wall-clock seconds. Automatic captures reuse the same state machine as
+manual `go` triggers; no overlapping captures are queued. The file
+`done` always refers to the most recently completed snapshot.
 
 ## Capture Lifecycle & Trigger Protocol
 
