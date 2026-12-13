@@ -531,7 +531,7 @@ echo "macbox: controls: click window to capture mouse, F8 to release, WASD move,
 if [ "$DEBUG_CAPTURE" -eq 1 ]; then
     # Every launch receives its own folder. Keep it outside the repository,
     # alongside other runtime data; never overwrite a previous session.
-    DEBUG_BUNDLE="${MACBOX_GPU_DEBUG_DIR:-$HOME/Library/Logs/macbox-gdk/graphics-debug/session-$(date +%Y%m%d-%H%M%S)-$}"
+    DEBUG_BUNDLE="${MACBOX_GPU_DEBUG_DIR:-$HOME/Library/Logs/macbox-gdk/graphics-debug/session-$(date +%Y%m%d-%H%M%S)-$$}"
     export MACBOX_SNAP_DIR="Z:$(printf '%s' "$DEBUG_BUNDLE" | tr '/' '\\')"
     MACBOX_SNAP_AUTO_EVERY="${MACBOX_SNAP_AUTO_EVERY:-450}"
     MACBOX_SNAP_AUTO_AFTER="${MACBOX_SNAP_AUTO_AFTER:-90}"
