@@ -249,6 +249,10 @@ pub(crate) fn match_pipeline(pipeline: This) -> Option<(u64, String)> {
     None
 }
 
+fn auto_capture_due(frame: u64, next: u64, captured: u64, every: u64, max: u64) -> bool {
+    every > 0 && max > 0 && next > 0 && captured < max && frame >= next
+}
+
 /// Polls the manual trigger and the optional frame-based automatic schedule.
 /// Automatic captures are bounded and never queue overlapping snapshots.
 pub(crate) fn poll_trigger(frame: u64) {
@@ -265,10 +269,13 @@ pub(crate) fn poll_trigger(frame: u64) {
     }
     let go = cfg.dir.join("go");
     let manual = go.exists();
-    let automatic = cfg.auto_every > 0
-        && cfg.auto_max > 0
-        && AUTO_CAPTURED.load(Ordering::Relaxed) < cfg.auto_max
-        && frame >= AUTO_NEXT_FRAME.load(Ordering::Relaxed);
+    let automatic = auto_capture_due(
+        frame,
+        AUTO_NEXT_FRAME.load(Ordering::Relaxed),
+        AUTO_CAPTURED.load(Ordering::Relaxed),
+        cfg.auto_every,
+        cfg.auto_max,
+    );
     if !manual && !automatic {
         return;
     }
@@ -2367,11 +2374,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounded_auto_capture_environment_parser_is_safe_by_default() {
-        // Parsing is exercised through its numeric behavior by constructing
-        // values in the same way as the launch-time limits.
-        assert!(48 <= 120, "default maximum must be bounded");
-        assert!(90 < 1_000_000, "default startup delay must be bounded");
+    fn automatic_capture_schedule_respects_start_delay_interval_and_maximum() {
+        assert!(!auto_capture_due(89, 90, 0, 450, 48));
+        assert!(auto_capture_due(90, 90, 0, 450, 48));
+        assert!(!auto_capture_due(539, 540, 1, 450, 48));
+        assert!(auto_capture_due(540, 540, 1, 450, 48));
+        assert!(!auto_capture_due(990, 990, 48, 450, 48));
+        assert!(!auto_capture_due(990, 990, 0, 0, 48));
+        assert!(!auto_capture_due(990, 990, 0, 450, 0));
+        assert!(!auto_capture_due(0, 0, 0, 450, 48));
     }
 
     #[test]
