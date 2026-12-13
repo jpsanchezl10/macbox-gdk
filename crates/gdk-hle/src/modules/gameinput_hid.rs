@@ -356,6 +356,25 @@ mod tests {
     }
 
     #[test]
+    fn triggers_do_not_turn_into_the_a_button() {
+        let mut r = at_rest();
+        r[5] = 255; // L2 is the analog left trigger, not Cross/A.
+        let pad = parse(&r).unwrap();
+        assert_eq!(pad.buttons & A, 0);
+        assert_eq!(pad.left_trigger, 1.0);
+        assert_eq!(pad.right_trigger, 0.0);
+        r[5] = 0;
+        r[6] = 255; // R2 is the right trigger.
+        let pad = parse(&r).unwrap();
+        assert_eq!(pad.buttons & A, 0);
+        assert_eq!(pad.left_trigger, 0.0);
+        assert_eq!(pad.right_trigger, 1.0);
+        r[6] = 0;
+        r[8] = 0x28; // Cross is Xbox A.
+        assert_eq!(parse(&r).unwrap().buttons & A, A);
+    }
+
+    #[test]
     fn dualsense_sticks_and_triggers_scale_with_up_positive() {
         let mut r = at_rest();
         r[1..7].copy_from_slice(&[0xff, 0x00, 0x00, 0xff, 0xff, 0x80]);

@@ -113,6 +113,38 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 
 ## Controllers & Keyboard/Mouse
 
+### PlayStation DualSense (PS5)
+
+The default macOS launcher now presents one stable Xbox-compatible gamepad
+(`MACBOX_ONE_PAD=1`). In automatic mode (`MACBOX_PAD_SOURCE=auto`), MacBox
+prefers native macOS `GameController.framework`, then direct Sony DualSense HID,
+and only then Wine/XInput. This avoids a duplicate SDL/XInput device overriding
+the button layout. Override `MACBOX_ONE_PAD=0` for multi-controller games.
+
+| DualSense control | Xbox GameInput control |
+| --- | --- |
+| Cross / × | A |
+| Circle / ○ | B |
+| Square / □ | X |
+| Triangle / △ | Y |
+| L1 / R1 | Left / right shoulder (LB / RB) |
+| L2 / R2 | Analog left / right trigger (LT / RT), **not face buttons** |
+| Left / right stick movement | Left / right analog stick |
+| L3 / R3 (stick click) | Left / right stick button |
+| D-pad | D-pad |
+| Options | Menu / Start |
+| Create, touchpad click | View / Back |
+| PS, mute, touch gestures | System controls; not emulated as Xbox gameplay buttons |
+
+If L2 activates A, check the `gamepad input source` line with `MACBOX_LOG=info`
+and run once with `MACBOX_INPUT_WATCH=1` to see `buttons` and `triggers`.
+The expected result from L2 alone is `left_trigger` increasing with no `A`
+bit (`0x4`). To isolate the three backends use
+`MACBOX_PAD_SOURCE=native`, `MACBOX_PAD_SOURCE=hid`, or
+`MACBOX_PAD_SOURCE=xinput`. None of these require renaming game files.
+If native macOS and Sony HID cannot see the controller, the automatic mode
+still permits Wine/XInput; its mapping may depend on Wine/SDL.
+
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
 A Wine built without SDL2 (on macOS, only the IOHID bus) lists a DualSense as a plain HID gamepad, and XInput then has no pad. MacBox reads DualSense and DualSense Edge pads through HID itself in that case: an XInput slot with no pad takes the next such pad (cross A, circle B, square X, triangle Y, options Menu, create and the touchpad View; no rumble). `MACBOX_HID_PADS=0` turns this off.

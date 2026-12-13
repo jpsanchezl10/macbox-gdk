@@ -1031,6 +1031,46 @@ impl Mac {
     }
 }
 
+/// Which host input system should supply console gamepad readings.
+/// Automatic selection prefers native macOS GameController, then direct Sony HID,
+/// then Wine XInput. This avoids a wrongly mapped Wine pad shadowing a DualSense.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ControllerSource {
+    #[default]
+    Auto,
+    Native,
+    Hid,
+    XInput,
+}
+
+impl ControllerSource {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "native" | "macos" | "dualsense" | "ps5" => Some(Self::Native),
+            "hid" => Some(Self::Hid),
+            "xinput" | "wine" => Some(Self::XInput),
+            _ => None,
+        }
+    }
+}
+
+/// Launcher defaults to auto; allow an explicit backend for controller debugging.
+/// The selection is fixed for the process so a title's device identity is stable.
+pub(super) fn controller_source() -> ControllerSource {
+    use std::sync::OnceLock;
+    static SOURCE: OnceLock<ControllerSource> = OnceLock::new();
+    *SOURCE.get_or_init(|| {
+        let value = std::env::var("MACBOX_PAD_SOURCE").unwrap_or_default();
+        let source = ControllerSource::parse(&value).unwrap_or_else(|| {
+            tracing::warn!(value, "invalid MACBOX_PAD_SOURCE; expected auto, native, hid or xinput");
+            ControllerSource::Auto
+        });
+        tracing::info!(source = ?source, "gamepad host input routing (MACBOX_PAD_SOURCE)");
+        source
+    })
+}
+
 /// Whether the title sees one pad (`MACBOX_ONE_PAD=1`); see the module notes.
 pub(super) fn one_pad_from_env() -> bool {
     let on = std::env::var("MACBOX_ONE_PAD").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
@@ -1075,6 +1115,18 @@ mod tests {
     use super::*;
 
     const A: u32 = 4;
+
+    #[test]
+    fn controller_source_modes_are_unambiguous() {
+        use ControllerSource as S;
+        assert_eq!(S::parse(""), Some(S::Auto));
+        assert_eq!(S::parse("auto"), Some(S::Auto));
+        assert_eq!(S::parse("PS5"), Some(S::Native));
+        assert_eq!(S::parse("native"), Some(S::Native));
+        assert_eq!(S::parse("HID"), Some(S::Hid));
+        assert_eq!(S::parse("wine"), Some(S::XInput));
+        assert_eq!(S::parse("other"), None);
+    }
 
     #[test]
     fn one_pad_takes_every_button_and_the_furthest_axis() {

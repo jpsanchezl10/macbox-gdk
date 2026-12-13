@@ -166,6 +166,13 @@ d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 3
 d MACBOX_NULL_PAGE 1
 d MACBOX_PLACED_TWIN 1
 d MACBOX_VIEW_INLINE all
+# Single-controller titles otherwise change devices when Wine enumerates the
+# same DualSense via SDL/XInput and native macOS. Allow 0 for multiplayer.
+d MACBOX_ONE_PAD 1
+# Prefer native GameController, then Sony HID, finally Wine/XInput. Both the
+# native and direct HID routes preserve L2/R2 as triggers, Cross as Xbox A.
+# Override with native, hid, or xinput to diagnose a controller backend.
+d MACBOX_PAD_SOURCE auto
 d MACBOX_INPUT_LATCH 1
 d MACBOX_INPUT_REFOCUS 1
 d MACBOX_KEYMAP pc

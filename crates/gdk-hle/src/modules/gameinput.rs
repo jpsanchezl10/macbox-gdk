@@ -1740,17 +1740,25 @@ mod host {
         /// `GameController.framework` controllers.
         native_packet: [u32; PADS],
         native_last: [Option<PadState>; PADS],
+        /// Tracks which direct HID slots are occupied, so a Sony controller
+        /// isn't also exposed via Wine/XInput as another (possibly mis-mapped) pad.
+        hid_active: [bool; PADS],
+        source_last: [Option<&'static str>; PADS],
     }
 
     impl Host {
-        /// macOS port: a slot XInput leaves empty takes the next DualSense
-        /// read through HID (`gameinput_hid.rs`): the first empty slot the
-        /// first such pad, and so on.
-        fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
-            let index = self.empty_until[..slot].iter().filter(|e| e.is_some()).count();
-            let (pad, packet) = super::hid::pad_for(index)?;
-            self.watch.pad(slot, Some((pad, packet)), now());
-            Some(pad)
+        /// Each Sony HID reader has a stable index independent of Wine/XInput.
+        fn hid_pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
+            let report = super::hid::pad_for(slot);
+            self.hid_active[slot] = report.is_some();
+            report
+        }
+
+        fn note_source(&mut self, slot: usize, source: &'static str) {
+            if self.source_last[slot] != Some(source) {
+                self.source_last[slot] = Some(source);
+                tracing::info!(slot, source, "gamepad input source");
+            }
         }
     }
 
@@ -1767,62 +1775,88 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            // macOS port: `MACBOX_HOST_PADS=0` leaves every XInput slot empty, so
-            // only the keyboard's stand-in pad exists (bench runs: a controller
-            // waking over Bluetooth took over from the scripted keys and paused
-            // the title, queue89).
+            use super::mac::ControllerSource as CS;
+            // Explicitly allow disabling host gamepads for unattended title tests.
             static HOST_PADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !*HOST_PADS.get_or_init(|| std::env::var("MACBOX_HOST_PADS").as_deref() != Ok("0")) {
                 return self.rearm.pad(slot, Some(None), now());
             }
-            // Native macOS GameController.framework (DualShock 4, DualSense,
-            // Xbox over Bluetooth or USB) via the Metal bridge.
-            if let Some((buttons, lt, rt, lx, ly, rx, ry)) = gdk_gpu::metal_poll_gamepad(slot) {
-                let dead = |v: f32| if v.abs() < 0.06 { 0.0 } else { v.clamp(-1.0, 1.0) };
-                let pad = PadState {
-                    buttons,
-                    left_trigger: lt.clamp(0.0, 1.0),
-                    right_trigger: rt.clamp(0.0, 1.0),
-                    left_x: dead(lx),
-                    left_y: dead(ly),
-                    right_x: dead(rx),
-                    right_y: dead(ry),
-                };
-                if self.native_last[slot] != Some(pad) {
-                    self.native_packet[slot] = self.native_packet[slot].wrapping_add(1);
-                    self.native_last[slot] = Some(pad);
+            let source = super::mac::controller_source();
+
+            // Prefer GameController.framework: it exposes Sony Cross as A and
+            // L2/R2 as analog triggers, with no SDL/Wine gamepad remapping.
+            if matches!(source, CS::Auto | CS::Native) {
+                if let Some((buttons, lt, rt, lx, ly, rx, ry)) = gdk_gpu::metal_poll_gamepad(slot) {
+                    let dead = |v: f32| if v.abs() < 0.06 { 0.0 } else { v.clamp(-1.0, 1.0) };
+                    let pad = PadState {
+                        buttons,
+                        left_trigger: lt.clamp(0.0, 1.0),
+                        right_trigger: rt.clamp(0.0, 1.0),
+                        left_x: dead(lx),
+                        left_y: dead(ly),
+                        right_x: dead(rx),
+                        right_y: dead(ry),
+                    };
+                    if self.native_last[slot] != Some(pad) {
+                        self.native_packet[slot] = self.native_packet[slot].wrapping_add(1);
+                        self.native_last[slot] = Some(pad);
+                    }
+                    self.hid_active[slot] = false;
+                    self.empty_until[slot] = None;
+                    self.note_source(slot, "native-macos");
+                    let packet = self.native_packet[slot];
+                    self.watch.pad(slot, Some((pad, packet)), now());
+                    return self.rearm.pad(slot, Some(Some((pad, packet))), now());
                 }
-                let packet = self.native_packet[slot];
-                self.empty_until[slot] = None;
-                self.watch.pad(slot, Some((pad, packet)), now());
-                return self.rearm.pad(slot, Some(Some((pad, packet))), now());
+                self.native_last[slot] = None;
             }
-            self.native_last[slot] = None;
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                if let Some(pad) = self.hid_pad(slot) {
-                    return Some(pad);
-                }
+
+            // A native controller may also be reported by the Wine HID or
+            // XInput bus. Do not expose the same physical pad twice.
+            if source == CS::Native
+                || (source == CS::Auto && self.native_last.iter().any(Option::is_some))
+            {
                 self.watch.pad(slot, None, now());
                 return self.rearm.pad(slot, Some(None), now());
             }
-            // macOS port: XInput is not asked while `MACBOX_PAD_REARM`
-            // re-arms its reads; the slot reports what the watchdog says.
+
+            // Direct Sony HID reports preserve the genuine DualSense layout.
+            // In auto mode they take precedence over SDL/Wine XInput, whose
+            // device-specific mapping can mislabel L2 as the A button.
+            if matches!(source, CS::Auto | CS::Hid) {
+                if let Some((pad, packet)) = self.hid_pad(slot) {
+                    self.empty_until[slot] = None;
+                    self.note_source(slot, "dualsense-hid");
+                    self.watch.pad(slot, Some((pad, packet)), now());
+                    return self.rearm.pad(slot, Some(Some((pad, packet))), now());
+                }
+            }
+            if source == CS::Hid
+                || (source == CS::Auto && self.hid_active.iter().any(|&active| active))
+            {
+                self.watch.pad(slot, None, now());
+                return self.rearm.pad(slot, Some(None), now());
+            }
+
+            // Wine/XInput is the fallback for controllers which neither native
+            // GameController nor the Sony HID reader can see.
+            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+                self.watch.pad(slot, None, now());
+                return self.rearm.pad(slot, Some(None), now());
+            }
             if !self.rearm.may_ask(now()) {
                 return self.rearm.pad(slot, None, now());
             }
             let mut state = XINPUT_STATE::default();
-            // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                if let Some(pad) = self.hid_pad(slot) {
-                    return Some(pad);
-                }
                 self.watch.pad(slot, None, now());
                 return self.rearm.pad(slot, Some(None), now());
             }
             self.empty_until[slot] = None;
             let pad = convert(&state.Gamepad);
             let packet = state.dwPacketNumber;
+            self.note_source(slot, "wine-xinput");
             self.watch.pad(slot, Some((pad, packet)), now());
             self.rearm.pad(slot, Some(Some((pad, packet))), now())
         }
