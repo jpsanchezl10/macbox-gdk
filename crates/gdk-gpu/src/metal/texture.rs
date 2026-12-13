@@ -920,8 +920,12 @@ static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
 #[inline]
 fn enqueue_untried(t: &Arc<MetalTexture>) {
+    // Check the queued bit under the same mutex as drain_untried. Checking
+    // it before locking can lose a requeue when a drain removes the texture
+    // but has not yet cleared its queued bit (e.g. a finer mip was requested
+    // during an in-flight upload).
+    let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
     if !t.queued_untried.swap(true, Ordering::AcqRel) {
-        let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         q.push(t.clone());
         HAS_UNTRIED.store(true, Ordering::Release);
     }
@@ -931,14 +935,14 @@ fn drain_untried() -> Vec<Arc<MetalTexture>> {
     if !HAS_UNTRIED.load(Ordering::Acquire) {
         return Vec::new();
     }
-    let items = {
-        let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
-        HAS_UNTRIED.store(false, Ordering::Release);
-        std::mem::take(&mut *q)
-    };
+    let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
+    let items = std::mem::take(&mut *q);
+    // The queue and its per-texture dedup flags must change atomically with
+    // respect to enqueue_untried, otherwise requests can disappear.
     for t in &items {
         t.queued_untried.store(false, Ordering::Release);
     }
+    HAS_UNTRIED.store(false, Ordering::Release);
     items
 }
 
@@ -5187,6 +5191,45 @@ pub(crate) fn test_done(t: &Arc<MetalTexture>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_texture_reenqueue_waits_for_drain_lock_and_is_not_lost() {
+        needs_bridge!("queued_texture_reenqueue_waits_for_drain_lock_and_is_not_lost");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let (t, _mem) = followed(512, 4, 1);
+        enqueue_untried(&t);
+
+        // Emulate the critical drain boundary while the queue is locked.
+        // An enqueue must not decide "already queued" before obtaining
+        // that lock: the old implementation could then lose the request.
+        let mut queue = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(queue.iter().any(|u| Arc::ptr_eq(u, &t)));
+        let (start_tx, start_rx) = std::sync::mpsc::sync_channel(0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start_tx.send(()).unwrap();
+                enqueue_untried(&t);
+                done_tx.send(()).unwrap();
+            });
+            start_rx.recv().unwrap();
+            assert!(
+                matches!(
+                    done_rx.recv_timeout(std::time::Duration::from_millis(100)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "enqueue must acquire the queue lock before checking dedup state"
+            );
+            queue.clear();
+            t.queued_untried.store(false, Ordering::Release);
+            HAS_UNTRIED.store(false, Ordering::Release);
+            drop(queue);
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        });
+        assert!(queued(&t), "upload request after the drain must remain queued");
+        assert_eq!(drain_untried().len(), 1);
+        test_done(&t);
+    }
 
     #[test]
     fn standard_staging_capacity_uses_strict_working_set_threshold() {
