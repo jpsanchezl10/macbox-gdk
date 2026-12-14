@@ -640,6 +640,7 @@ struct SnapState {
     scene_roi_seen: usize,
     scene_roi_captured: usize,
     scene_roi_failed: usize,
+    scene_roi_candidate_events: usize,
     scene_roi_notes: Vec<String>,
     metal_reserved_slots: usize,
     metal_reserved_bytes: usize,
@@ -933,6 +934,30 @@ pub(crate) fn tracked_mfx_scene_color() -> Option<Arc<MetalTexture>> {
     if !capturing() || !config().is_some_and(|cfg| cfg.scene_roi) { return None; }
     last_mfx_scene_color().lock().unwrap_or_else(|e| e.into_inner())
         .as_ref().filter(|tex| !tex.is_evicted()).cloned()
+}
+
+/// Recording-order *candidate* only: no GPU readback is taken at a possibly
+/// unfinished clear, copy, resolve or upload. The caller may later abandon
+/// or drop the operation; report it as a request, never an executed writer.
+pub(crate) fn note_scene_color_candidate(
+    tex: &Arc<MetalTexture>,
+    kind: &'static str,
+    details: impl FnOnce() -> String,
+) {
+    if !capturing() || !config().is_some_and(|cfg| cfg.scene_roi) {
+        return;
+    }
+    let is_known = last_mfx_scene_color().lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|prev| prev.handle == tex.handle && prev.resource_id == tex.resource_id);
+    if !is_known { return; }
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    g.scene_roi_candidate_events += 1;
+    if g.scene_roi_notes.len() < 64 {
+        g.scene_roi_notes.push(format!(
+            "candidate_request_only kind={kind} physical_id={:#x} {}",
+            tex.resource_id, details()
+        ));
+    }
 }
 
 fn scene_roi_evidence_complete(required: bool, captured: usize, failed: usize) -> bool {
@@ -1366,8 +1391,9 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     }
     if cfg.scene_roi {
         let _ = writeln!(summary, "=== COMPLETED SCENE-COLOR WRITER ROI (suspect left, control right) ===");
-        let _ = writeln!(summary, "scene_roi seen={} captured={} failed={} start={} max={} recording_order_only=true exact_prior_mfx_physical_identity=true",
-            taken.scene_roi_seen, taken.scene_roi_captured, taken.scene_roi_failed, cfg.scene_roi_start, cfg.scene_roi_max);
+        let _ = writeln!(summary, "scene_roi seen={} captured={} failed={} candidate_requests={} start={} max={} recording_order_only=true exact_prior_mfx_physical_identity=true",
+            taken.scene_roi_seen, taken.scene_roi_captured, taken.scene_roi_failed,
+            taken.scene_roi_candidate_events, cfg.scene_roi_start, cfg.scene_roi_max);
         for note in &taken.scene_roi_notes { let _ = writeln!(summary, "scene_roi {note}"); }
         if taken.scene_roi_captured == 0 {
             let _ = writeln!(summary, "scene_roi_no_evidence: prior MetalFX target absent, changed, or not a completed matching RTV/static UAV writer");
