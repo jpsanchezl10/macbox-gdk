@@ -111,7 +111,20 @@ upscale dispatch during a triggered frame, independently of
 snapshots for this targeted test; ordinary `--gpu-debug` behavior is
 unchanged.
 
-While the artifacts are on screen, run in a second Terminal:
+While the artifacts are on screen, run this **single command** in a
+second Terminal; it selects the correct session, triggers a capture and
+packages the matching snapshot and log:
+
+```sh
+cd ~/macbox-gdk
+bash tools/macos/capture-upscale.sh
+```
+
+Upload `~/Desktop/macbox-upscale-boundary.zip`. The helper warns if
+the session was not started with MFX boundary capture or if the
+selected frame contained no upscale dispatch.
+
+Alternatively, the equivalent manual sequence is:
 
 ```sh
 DIR=$(ls -td "$HOME"/Library/Logs/macbox-gdk/graphics-debug/session-* | head -1)
