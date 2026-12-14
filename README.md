@@ -23,6 +23,45 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 `./setup.sh` automatically installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` and `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
 
+### Native pre-launch game menu
+
+On macOS, running `./macbox.sh` opens the **MacBox GDK Launch Configuration** window
+before starting any game. It is a native AppKit/WebKit launcher with a dark,
+cinematic menu, not a terminal questionnaire. It does **not** replace or reuse
+the game window: after choosing **Start Game**, the launcher closes and the
+Wine/Metal game opens its own window. Sharing one native window across that
+handoff would require a separate change to the runtime presentation system.
+
+The menu loads the most recent title (or choose an executable), detects the
+Mac's memory, and uses the existing shell presets (`low-ram`, `balanced`,
+`high`, `quality`, `bench`). Settings persist in
+`~/Library/Application Support/MacBox GDK/launcher-settings.json`; only
+explicit overrides are passed to the existing launch script, keeping current
+GPU and memory preset defaults authoritative. Selecting a different preset
+clears custom overrides. ScriptHook VI/Chiev VI is **off by default** and
+requires `<title>/shvi/shvi_core.dll`; it remains experimental and intended
+for offline story mode.
+
+- **Keyboard:** Up/Down chooses an item, Left/Right changes its value, Enter
+  selects, Escape returns to Quick Start, PageUp/PageDown changes category.
+- **Controller:** D-pad or left stick navigates, **A** selects, **B** returns,
+  left/right shoulder buttons change category. Mouse clicks also work.
+- **Launch:** `./macbox.sh` or `./macbox.sh menu [title.exe]`. The launcher
+  is compiled locally using Xcode Command Line Tools on first launch; no
+  third-party UI package is required.
+- **Direct CLI:** `./macbox.sh run --preset balanced game.exe` or
+  `./macbox.sh --preset balanced game.exe` bypasses the menu. Set
+  `MACBOX_MENU=0` for the old no-argument behavior.
+- **Mod via CLI:** `./macbox.sh run --mod-menu game.exe` (disable via
+  `--no-mod-menu` or `MACBOX_SHVI=0`).
+
+The native launcher shows settings prior to game launch; it does not overlay a
+menu on top of a running game. The Chiev VI **in-game** F4 overlay is a separate
+feature and its compatibility with Wine input and native Metal has not been
+verified.
+
+---
+
 ### 2. Run a title (one command — auto-tuned for your Mac)
 
 `./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `--preset high` sits between `balanced` and `quality`: Series S with frame generation, full textures and a 1600x900 window), enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
