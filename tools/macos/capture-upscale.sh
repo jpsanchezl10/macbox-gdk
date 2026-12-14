@@ -4,43 +4,103 @@
 set -euo pipefail
 
 ROOT="${MACBOX_CAPTURE_ROOT:-$HOME/Library/Logs/macbox-gdk/graphics-debug}"
-# macbox.sh names the session with its PID and execs gpu-debug-run.sh,
-# which preserves that PID for the life of the game. A quiet game may stop
-# updating its log for many minutes, so log age is NOT proof of inactivity.
-# Choose the newest MFX-armed session whose launcher process still exists.
-# Explicit MACBOX_CAPTURE_SESSION always wins.
 DIR="${MACBOX_CAPTURE_SESSION:-}"
-if [[ -z "$DIR" ]]; then
-  shopt -s nullglob
-  latest_armed=""
-  for log in "$ROOT"/session-*/session.log; do
-    grep -q 'mfx_boundary=true' "$log" || continue
-    candidate=${log%/session.log}
-    latest_armed="$candidate"
-    pid=${candidate##*-}
-    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-      DIR="$candidate"
-    fi
-  done
-  if [[ -z "$DIR" && -n "$latest_armed" ]]; then
-    # A custom launcher may not preserve the normal macbox.sh PID.
-    # Try the most recent armed session rather than falsely rejecting it;
-    # the manual trigger's completion check will detect an inactive game.
-    DIR="$latest_armed"
-    echo "WARNING: session process could not be confirmed; attempting capture in $DIR" >&2
+MODE="${1:-}"
+case "$MODE" in
+  ""|--list|--probe) ;;
+  *) echo "Usage: bash tools/macos/capture-upscale.sh [--list|--probe]" >&2; exit 2 ;;
+esac
+
+# The launch-time capture.meta is authoritative. Older sessions can only be
+# identified by an optional runtime startup message in session.log.
+armed() {
+  local candidate="$1"
+  if [[ -f "$candidate/capture.meta" ]]; then
+    grep -qx 'mfx_boundary=true' "$candidate/capture.meta"
+  else
+    [[ -f "$candidate/session.log" ]] &&
+      grep -q 'mfx_boundary=true' "$candidate/session.log"
   fi
-fi
-if [[ -z "$DIR" || ! -f "$DIR/session.log" ]]; then
-  echo "No MetalFX-enabled graphics-debug session found in $ROOT." >&2
-  echo "Use MACBOX_CAPTURE_SESSION=/exact/session/path to select one." >&2
-  exit 1
-fi
-if ! grep -q 'mfx_boundary=true' "$DIR/session.log"; then
-  echo "Selected session is not MetalFX-enabled: $DIR" >&2
-  exit 1
+}
+disabled() {
+  local candidate="$1"
+  [[ -f "$candidate/capture.meta" ]] &&
+    grep -qx 'mfx_boundary=false' "$candidate/capture.meta"
+}
+session_pid() {
+  local candidate="$1" pid=""
+  if [[ -f "$candidate/capture.meta" ]]; then
+    pid=$(sed -n 's/^launcher_pid=//p' "$candidate/capture.meta" | head -n 1)
+  fi
+  [[ -n "$pid" ]] || pid="${candidate##*-}"
+  if [[ "$pid" =~ ^[0-9]+$ ]]; then printf '%s\n' "$pid"; fi
+}
+live_session() {
+  local pid=""
+  pid=$(session_pid "$1")
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+describe_session() {
+  local candidate="$1" state="unverified (legacy)" active="stopped"
+  if armed "$candidate"; then state="MFX requested"; fi
+  if disabled "$candidate"; then state="MFX disabled"; fi
+  if live_session "$candidate"; then active="running"; fi
+  printf '  %s [%s; %s]\n' "$candidate" "$state" "$active"
+}
+shopt -s nullglob
+verified=""
+unverified=""
+seen=0
+for candidate in "$ROOT"/session-*; do
+  [[ -d "$candidate" ]] || continue
+  [[ -f "$candidate/README.txt" || -f "$candidate/session.log" || -f "$candidate/capture.meta" ]] || continue
+  seen=$((seen + 1))
+  if live_session "$candidate"; then
+    if armed "$candidate"; then
+      verified="$candidate"
+    elif ! disabled "$candidate"; then
+      # Pre-fix sessions had no manifest; accept a live one with a warning.
+      unverified="$candidate"
+    fi
+  fi
+done
+
+if [[ "$MODE" == "--list" ]]; then
+  echo "Graphics-debug sessions in $ROOT:"
+  if (( seen == 0 )); then
+    echo "  (none; --gpu-debug may not have been enabled)"
+  else
+    for candidate in "$ROOT"/session-*; do
+      [[ -d "$candidate" ]] || continue
+      [[ -f "$candidate/README.txt" || -f "$candidate/session.log" || -f "$candidate/capture.meta" ]] || continue
+      describe_session "$candidate"
+    done
+  fi
+  exit 0
 fi
 
+if [[ -z "$DIR" ]]; then DIR="${verified:-$unverified}"; fi
+if [[ -z "$DIR" || ! -d "$DIR" ]]; then
+  echo "No live MetalFX graphics-debug session found in $ROOT." >&2
+  echo "Run 'bash tools/macos/capture-upscale.sh --list' to inspect sessions." >&2
+  echo "Launch with MACBOX_SNAP_MFX=1 and ./macbox.sh --gpu-debug." >&2
+  echo "For a custom directory, set MACBOX_CAPTURE_SESSION=/exact/session/path." >&2
+  exit 1
+fi
+if disabled "$DIR"; then
+  echo "MFX capture was disabled for session: $DIR" >&2
+  echo "Restart with MACBOX_SNAP_MFX=1 and --gpu-debug." >&2
+  exit 1
+fi
+if ! armed "$DIR"; then
+  echo "WARNING: legacy session has no verified MetalFX capture marker." >&2
+  echo "Attempting a trigger; a completed snapshot will confirm whether the MFX boundary was captured." >&2
+fi
+if ! live_session "$DIR"; then
+  echo "WARNING: launch process not found; snapshot may time out if the game exited." >&2
+fi
 echo "Using session: $DIR"
+if [[ "$MODE" == "--probe" ]]; then exit 0; fi
 rm -f "$DIR/done"
 touch "$DIR/go"
 
@@ -54,13 +114,17 @@ for ((i=0; i<300; i++)); do
 done
 if [[ "$complete" != 1 ]]; then
   echo "Capture not completed. The game must be running and rendering." >&2
-  tail -25 "$DIR/session.log" >&2
+  if [[ -f "$DIR/session.log" ]]; then
+    tail -25 "$DIR/session.log" >&2
+  else
+    echo "No session.log in $DIR; inspect game launch output." >&2
+  fi
   exit 1
 fi
 
 SNAP=$(tr '\\' '/' < "$DIR/done" | tail -1 | awk -F/ '{print $NF}')
 case "$SNAP" in
-  metal-snap-*) ;;
+  metal-snap-*|d3d12-snap-*) ;;
   *) echo "Unexpected snapshot name: $SNAP" >&2; exit 1 ;;
 esac
 if [[ ! -s "$DIR/$SNAP/summary.txt" ]]; then
@@ -70,7 +134,11 @@ fi
 
 OUT="$HOME/Desktop/macbox-upscale-boundary.zip"
 rm -f "$OUT"
-(cd "$DIR" && zip -qr "$OUT" "$SNAP" session.log README.txt)
+items=("$SNAP")
+for file in session.log README.txt capture.meta; do
+  [[ ! -f "$DIR/$file" ]] || items+=("$file")
+done
+(cd "$DIR" && zip -qr "$OUT" "${items[@]}")
 
 if grep -q '^=== METALFX UPSCALE BOUNDARY ===' "$DIR/$SNAP/summary.txt"; then
   echo "MFX input/output evidence captured."
