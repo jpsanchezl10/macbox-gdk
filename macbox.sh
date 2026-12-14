@@ -278,26 +278,29 @@ apply_preset() {
             preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.75"
             ;;
         high)
-            # Between balanced and quality: keeps balanced's Series S profile
-            # and FG settings (FG keeps running there) with quality's full
-            # textures and a larger output window.
+            # Higher detail than balanced without uncapped streamed textures.
+            # Keep the Series S memory profile and frame generation.
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1600x900"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
             preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
-            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "512"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.85"
             ;;
         quality)
-            CONSOLE="series-x"
+            # Prioritize 1080p and full render scale without the Series X
+            # profile's extra memory demand. Series X and 1024 px remain
+            # opt-in overrides on machines with verified memory headroom.
+            CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1920x1080"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
             preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
-            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "512"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "64"

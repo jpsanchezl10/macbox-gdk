@@ -209,6 +209,16 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 
 ### Recommended Presets
 
+The MacBox launcher and CLI share the same preset defaults: **Balanced** remains
+unchanged (Series S, 1280x720, 256 px texture cap, 75% render scale). **High**
+uses Series S, 1600x900, a 512 px compressed-texture cap and 85% render scale.
+**Quality** uses Series S, 1920x1080, a 512 px compressed-texture cap and
+100% render scale. This avoids the previous uncapped-texture defaults that
+coincided with severe memory-pressure stalls. The limits apply to eligible
+streamed compressed mipmapped textures, not all GPU allocations. Higher
+texture caps and Series X remain manual overrides, not automatically selected
+from installed RAM.
+
 ```bash
 # 16 GiB Apple Silicon Mac (lowest RAM footprint; run.sh also auto-applies these on <=16 GiB Macs)
 MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
@@ -220,10 +230,11 @@ MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
   tools/macos/run.sh run --execute /path/to/title.exe
 
-# 32 GiB+ Apple Silicon Mac (higher visual fidelity)
-MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 \
-MACBOX_WINDOW_MAX=1920x1080 MACBOX_METAL_MAX_TEX_DIM=1024 \
-  tools/macos/run.sh run --execute /path/to/title.exe
+# Quality preset (higher visual fidelity with bounded texture residency)
+./macbox.sh --preset quality /path/to/title.exe
+
+# Optional on machines with verified GPU memory headroom only:
+# ./macbox.sh --preset quality --console series-x --max-tex-dim 1024 /path/to/title.exe
 
 # Profiling a slow scene (prints GPU pass timings + CPU/memory breakdown)
 MACBOX_GPU=metal MACBOX_LOG=info MACBOX_METAL_STATS=2 \
