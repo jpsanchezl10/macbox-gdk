@@ -56,6 +56,11 @@ const DEFAULT_IO_MAX_TEX: u64 = 10;
 const DEFAULT_IO_MAX_MIB: u64 = 32;
 const MAX_IO_NOTES: usize = 192;
 const MAX_IO_WRITER_HANDLES: usize = 4096;
+/// The precise scene-color tile from capture 5. The adjacent left tile is
+/// retained as a control in the same 256x128 ROI readback.
+const SCENE_ROI_SIZE: u32 = 128;
+const SCENE_ROI_BAD: [u32; 2] = [384, 384];
+const SCENE_ROI_CONTROL: [u32; 2] = [256, 384];
 
 const TRACE_SHADOW: u8 = 1;
 const TRACE_RG11: u8 = 2;
@@ -72,6 +77,9 @@ struct SnapConfig {
     trace: u8,
     mfx_boundary: bool,
     io_pipe: Option<String>,
+    scene_roi: bool,
+    scene_roi_start: usize,
+    scene_roi_max: usize,
     io_max_tex: usize,
     io_max_bytes: usize,
     screen_only: bool,
@@ -143,6 +151,9 @@ fn config() -> Option<&'static SnapConfig> {
         let io_pipe = std::env::var("MACBOX_SNAP_IO_PIPE").ok()
             .map(|p| p.trim().to_ascii_lowercase())
             .filter(|p| !p.is_empty());
+        let scene_roi = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_SCENE_ROI").ok().as_deref());
+        let scene_roi_start = bounded_env_u64("MACBOX_SNAP_SCENE_ROI_START", 0, 4096) as usize;
+        let scene_roi_max = bounded_env_u64("MACBOX_SNAP_SCENE_ROI_MAX", 6, 12) as usize;
         let io_max_tex = bounded_env_u64("MACBOX_SNAP_IO_MAX_TEX", DEFAULT_IO_MAX_TEX, 24) as usize;
         let io_max_bytes = (bounded_env_u64("MACBOX_SNAP_IO_MAX_MIB", DEFAULT_IO_MAX_MIB, 128) as usize) << 20;
         let screen_only = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_SCREEN_ONLY").ok().as_deref());
@@ -163,6 +174,9 @@ fn config() -> Option<&'static SnapConfig> {
             trace,
             mfx_boundary,
             io_pipe = ?io_pipe,
+            scene_roi,
+            scene_roi_start,
+            scene_roi_max,
             io_max_tex,
             io_max_bytes,
             screen_only,
@@ -176,7 +190,7 @@ fn config() -> Option<&'static SnapConfig> {
             auto_max,
             "MACBOX_SNAP enabled (manual go trigger or bounded automatic capture)"
         );
-        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, io_pipe, io_max_tex, io_max_bytes, screen_only, census_only, call_start, call_end, max_inline_tex, max_inline_bytes, auto_every, auto_after, auto_max })
+        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, io_pipe, scene_roi, scene_roi_start, scene_roi_max, io_max_tex, io_max_bytes, screen_only, census_only, call_start, call_end, max_inline_tex, max_inline_bytes, auto_every, auto_after, auto_max })
     })
     .as_ref()
 }
@@ -623,6 +637,10 @@ struct SnapState {
     io_writer_hints: std::collections::HashMap<Handle, String>,
     io_writer_overflow: usize,
     io_unknown_writes: usize,
+    scene_roi_seen: usize,
+    scene_roi_captured: usize,
+    scene_roi_failed: usize,
+    scene_roi_notes: Vec<String>,
     metal_reserved_slots: usize,
     metal_reserved_bytes: usize,
     metal_skips: std::collections::BTreeMap<&'static str, usize>,
@@ -892,6 +910,127 @@ pub(crate) fn note_metal_io_compute_writers(pipeline: This, handles: &[Handle], 
 pub(crate) fn metal_io_writer_hint(handle: Handle) -> Option<String> {
     let g = state().lock().unwrap_or_else(|e| e.into_inner());
     g.io_writer_hints.get(&handle).cloned()
+}
+
+/// Only retained when a tester explicitly opts into the scene-color ROI
+/// tracer. The preceding frame's *physical* MetalFX input identifies the
+/// writer target before this frame reaches its own MetalFX boundary.
+static LAST_MFX_SCENE_COLOR: OnceLock<Mutex<Option<Arc<MetalTexture>>>> = OnceLock::new();
+
+fn last_mfx_scene_color() -> &'static Mutex<Option<Arc<MetalTexture>>> {
+    LAST_MFX_SCENE_COLOR.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn observe_mfx_scene_color(tex: &Arc<MetalTexture>) {
+    if !config().is_some_and(|cfg| cfg.scene_roi) { return; }
+    let mut last = last_mfx_scene_color().lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_none_or(|old| old.handle != tex.handle || old.resource_id != tex.resource_id) {
+        *last = Some(tex.clone());
+    }
+}
+
+pub(crate) fn tracked_mfx_scene_color() -> Option<Arc<MetalTexture>> {
+    if !capturing() || !config().is_some_and(|cfg| cfg.scene_roi) { return None; }
+    last_mfx_scene_color().lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().filter(|tex| !tex.is_evicted()).cloned()
+}
+
+fn scene_roi_bounds_fit(w: u32, h: u32) -> bool {
+    [SCENE_ROI_BAD, SCENE_ROI_CONTROL].iter().all(|&[x, y]| {
+        x.checked_add(SCENE_ROI_SIZE).is_some_and(|end| end <= w)
+            && y.checked_add(SCENE_ROI_SIZE).is_some_and(|end| end <= h)
+    })
+}
+
+/// Capture the exact faulty 128x128 scene-color tile and the adjacent tile
+/// side-by-side, only after a *completed render pass* or a statically resolved
+/// compute write. The buffer is 256x128 RGBA16F (256 KiB); at most 12 such
+/// buffers are captured, with no wait/stall inserted at each writer.
+/// This does not claim that the event is the GPU's actual first writer.
+pub(crate) fn enqueue_scene_color_writer_roi(
+    stream: &mut Stream,
+    tex: &Arc<MetalTexture>,
+    pipe_hash: u64,
+    label: &str,
+    kind: &'static str,
+) -> bool {
+    let Some(cfg) = config() else { return false; };
+    if !cfg.scene_roi || !capturing() || cfg.census_only
+        || tex.is_evicted()
+        || tex.kind != crate::metal::texture::kind::TWO
+        || tex.depth_or_layers != 1 || tex.samples != 1 || tex.base_mip != 0
+        || tex.format != format::mtl::RGBA16_FLOAT
+        || !scene_roi_bounds_fit(tex.width, tex.height)
+    {
+        return false;
+    }
+    let is_known = last_mfx_scene_color().lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|prev| prev.handle == tex.handle && prev.resource_id == tex.resource_id);
+    if !is_known { return false; }
+    const ROI_WIDTH: u32 = SCENE_ROI_SIZE * 2;
+    const ROI_PITCH: u64 = (ROI_WIDTH as u64) * 8;
+    const ROI_BYTES: usize = (ROI_PITCH as usize) * (SCENE_ROI_SIZE as usize);
+    {
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        let index = g.scene_roi_seen;
+        g.scene_roi_seen += 1;
+        if index < cfg.scene_roi_start || g.scene_roi_captured >= cfg.scene_roi_max {
+            return false;
+        }
+        if !metal_readback_budget_allows(
+            g.metal_reserved_slots, g.metal_reserved_bytes, ROI_BYTES,
+            cfg.max_inline_tex.saturating_sub(6), cfg.max_inline_bytes.saturating_sub(64 << 20)
+        ) {
+            g.scene_roi_failed += 1;
+            return false;
+        }
+        g.metal_reserved_slots += 1;
+        g.metal_reserved_bytes += ROI_BYTES;
+    }
+    let Some(m) = crate::metal::metal() else { return false; };
+    let Some(buf) = m.new_buffer(ROI_BYTES.next_multiple_of(65536)) else {
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        g.metal_reserved_slots = g.metal_reserved_slots.saturating_sub(1);
+        g.metal_reserved_bytes = g.metal_reserved_bytes.saturating_sub(ROI_BYTES);
+        g.scene_roi_failed += 1;
+        return false;
+    };
+    // The second copy starts 128 texels into each row; both offsets and row
+    // pitch satisfy Metal's 256-byte linear-texture alignment.
+    stream.barrier_scoped(Stream::BARRIER_SCOPE_TEX_ONLY_BIT);
+    stream.download(tex.handle, 0, 0, [SCENE_ROI_BAD[0], SCENE_ROI_BAD[1], 0],
+        [SCENE_ROI_SIZE, SCENE_ROI_SIZE, 1], buf.handle, 0, ROI_PITCH, ROI_BYTES as u64);
+    stream.download(tex.handle, 0, 0, [SCENE_ROI_CONTROL[0], SCENE_ROI_CONTROL[1], 0],
+        [SCENE_ROI_SIZE, SCENE_ROI_SIZE, 1], buf.handle, (SCENE_ROI_SIZE as u64) * 8,
+        ROI_PITCH, ROI_BYTES as u64);
+
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    g.scene_roi_captured += 1;
+    let ord = g.next_ord;
+    g.next_ord += 1;
+    g.calls.push(CallEntry {
+        ord, pipe_hash, pipe_label: label.to_owned(),
+        kind_tag: "scene_roi_writer", work: 1, render: None,
+    });
+    if g.scene_roi_notes.len() < 32 {
+        g.scene_roi_notes.push(format!(
+            "ord={ord} kind={kind} source_h={:#x} physical_id={:#x} pipe={pipe_hash:016x} ({label})",
+            tex.handle, tex.resource_id,
+        ));
+    }
+    g.metal_tex.push(MetalTexSnap {
+        ord, pipe_hash, pipe_label: label.to_owned(),
+        tag: format!("io-scene-roi-{kind}-suspect-left-control-right"),
+        w: ROI_WIDTH, h: SCENE_ROI_SIZE, slices: 1,
+        pix_fmt: PixFmt::Rgba16Float, console_fmt: tex.console_format,
+        pitch: ROI_PITCH as usize, slice_bytes: ROI_BYTES,
+        buf_handle: buf.handle, buf_cpu: SendPtr(buf.cpu as *mut u8),
+        total_bytes: ROI_BYTES,
+        source_handle: tex.handle, source_resource_id: tex.resource_id,
+        source_usage: tex.usage, source_base_mip: tex.base_mip,
+        global_remake_generation: crate::metal::texture::remake_generation(),
+    });
+    true
 }
 
 /// Small independent input/output budget; the regular frame budget
@@ -1215,6 +1354,15 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         let _ = writeln!(summary, "io_writer_coverage=recorded_static_compute_only tracked={} map_overflow={} unknown_compute_writes={}",
             taken.io_writer_hints.len(), taken.io_writer_overflow, taken.io_unknown_writes);
         for note in &taken.io_notes { let _ = writeln!(summary, "io {note}"); }
+    }
+    if cfg.scene_roi {
+        let _ = writeln!(summary, "=== COMPLETED SCENE-COLOR WRITER ROI (suspect left, control right) ===");
+        let _ = writeln!(summary, "scene_roi seen={} captured={} failed={} start={} max={} recording_order_only=true exact_prior_mfx_physical_identity=true",
+            taken.scene_roi_seen, taken.scene_roi_captured, taken.scene_roi_failed, cfg.scene_roi_start, cfg.scene_roi_max);
+        for note in &taken.scene_roi_notes { let _ = writeln!(summary, "scene_roi {note}"); }
+        if taken.scene_roi_captured == 0 {
+            let _ = writeln!(summary, "scene_roi_no_evidence: prior MetalFX target absent, changed, or not a completed matching RTV/static UAV writer");
+        }
     }
     let _ = writeln!(summary, "capture_window={}..={} reserved_slots={} reserved_bytes={} max_slots={} max_mib={}",
         cfg.call_start, cfg.call_end, taken.metal_reserved_slots, taken.metal_reserved_bytes,
