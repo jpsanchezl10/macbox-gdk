@@ -763,12 +763,7 @@ pub(crate) fn evict_unused(frame: u64) {
             let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = map.as_mut() {
                 for &(_, k, mem) in &to_evict[i..j] {
-                    let ok = m.get(&k).is_some_and(|t| {
-                        let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
-                        t.target
-                            && t.live_slots.load(Ordering::Acquire) == 0
-                            && (age >= if pressure { 120 } else { 240 })
-                    });
+                    let ok = m.get(&k).is_some_and(|t| target_evictable_now(t, frame, pressure));
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
                         by_remove.push((mem, k));
@@ -800,6 +795,16 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         drop(evicted);
     }
+}
+
+/// Revalidate eviction against the *current* target state after candidate
+/// selection. In particular a target may have gained live shader/RT slots
+/// since the earlier scan; such a target must never be removed.
+fn target_evictable_now(t: &MetalTexture, frame: u64, pressure: bool) -> bool {
+    let min_age = if pressure { 120 } else { 240 };
+    t.target
+        && t.live_slots.load(Ordering::Acquire) == 0
+        && frame.saturating_sub(t.last_used.load(Ordering::Acquire)) >= min_age
 }
 
 /// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).
@@ -5463,6 +5468,59 @@ mod tests {
         forget_at(mem as u64);
         let after = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
         assert_eq!(after, before, "{name}: the count drifted");
+    }
+
+    #[test]
+    fn target_eviction_rechecks_live_slots_after_candidate_selection() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED target_eviction_rechecks_live_slots_after_candidate_selection: no Metal bridge");
+            return;
+        }
+        let res = crate::resource::test_texture(128, 128, 28, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("synthetic descriptor");
+        desc.flags = RENDER_TARGET;
+        let target = make(0x4000_0000, &desc, 0, 0).expect("Metal render target");
+        let frame = 1000;
+        target.last_used.store(100, Ordering::Release);
+        assert!(target_evictable_now(&target, frame, false), "an old unused target may be evicted");
+        target.live_slots.store(1, Ordering::Release);
+        assert!(!target_evictable_now(&target, frame, true), "a target newly named by a live slot is protected");
+        target.live_slots.store(0, Ordering::Release);
+        target.last_used.store(frame, Ordering::Release);
+        assert!(!target_evictable_now(&target, frame, true), "a newly touched target is protected");
+        target.last_used.store(100, Ordering::Release);
+        assert!(target_evictable_now(&target, frame, true));
+    }
+
+    #[test]
+    fn retiring_a_target_keeps_existing_handles_alive_but_forces_new_identity() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED retiring_a_target_keeps_existing_handles_alive_but_forces_new_identity: no Metal bridge");
+            return;
+        }
+        let res = crate::resource::test_texture(128, 128, 28, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("synthetic descriptor");
+        desc.flags = RENDER_TARGET;
+        // The test never accesses the source pointer, but use allocated
+        // memory to mirror the normal resource lifecycle.
+        let mem = unsafe {
+            VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        }.cast::<u8>();
+        assert!(!mem.is_null());
+        let first = texture_of(mem as usize, &desc, 0).expect("first texture incarnation");
+        let old_handle = first.handle;
+        first.live_slots.store(1, Ordering::Release);
+        forget_at(mem as u64);
+        assert!(first.is_evicted(), "retirement must invalidate cached owner identity");
+        assert_eq!(first.handle, old_handle, "an old descriptor can keep the original Metal handle alive");
+        let second = texture_of(mem as usize, &desc, 0).expect("new texture incarnation");
+        assert!(!Arc::ptr_eq(&first, &second), "an address reused after release must not return the retired target");
+        assert!(!second.is_evicted());
+        first.live_slots.store(0, Ordering::Release);
+        forget_at(mem as u64);
+        drop(first);
+        drop(second);
+        unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
     }
 
     /// What `evict_unused` takes from the targets it saw: an unreferenced one
