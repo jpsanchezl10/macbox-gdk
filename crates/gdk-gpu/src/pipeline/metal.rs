@@ -42,6 +42,41 @@ pub(crate) struct Raster {
     pub(crate) clip: u64,
 }
 
+/// Compact immutable render-state evidence for an opt-in GPU snapshot. No
+/// raw shader, texture, or title memory is retained. The summary is captured
+/// at pipeline creation because the Metal pipeline cannot be introspected
+/// for the original D3D12 alpha/depth/cull settings later.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CaptureRenderState {
+    pub(crate) blend: [u64; 8],
+    pub(crate) samples: u64,
+    pub(crate) alpha_to_coverage: bool,
+    pub(crate) depth_compare: u64,
+    pub(crate) depth_write: u64,
+    pub(crate) stencil: u64,
+    pub(crate) cull: u64,
+    pub(crate) winding: u64,
+    pub(crate) clip: u64,
+    pub(crate) topology: u64,
+}
+
+impl CaptureRenderState {
+    fn from_parts(targets: &RenderTargets, depth: &DepthArgs, raster: &Raster) -> Self {
+        Self {
+            blend: targets.blend,
+            samples: targets.samples,
+            alpha_to_coverage: targets.alpha_to_coverage,
+            depth_compare: depth.compare,
+            depth_write: depth.write,
+            stencil: depth.stencil,
+            cull: raster.cull,
+            winding: raster.winding,
+            clip: raster.clip,
+            topology: targets.topology,
+        }
+    }
+}
+
 /// Static compute-shader hazard summary computed once at pipeline creation.
 /// Bit 0 (`1`) = buffers, bit 1 (`2`) = textures.
 #[derive(Clone, Copy, Debug)]
@@ -225,6 +260,8 @@ pub(crate) struct MetalPipeline {
     /// The depth-stencil state (0: none, for compute).
     pub(crate) depth: Handle,
     pub(crate) raster: Raster,
+    /// Immutable source state for matched GPU snapshot draw calls.
+    pub(crate) capture_render: Option<CaptureRenderState>,
     /// Where each stage's bindings are (the stages in `stages`' order).
     pub(crate) layout: Layout,
     pub(crate) stages: Vec<(Arc<Shader>, Visibility)>,
@@ -839,6 +876,7 @@ impl MetalPipeline {
                     threads: p.threads,
                     depth: 0,
                     raster: Raster::default(),
+                    capture_render: None,
                     layout,
                     stages,
                     geometry: None,
@@ -887,6 +925,7 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
+        let capture_render = Some(CaptureRenderState::from_parts(&targets, &depth_args, &raster));
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
@@ -952,6 +991,7 @@ impl MetalPipeline {
             threads: pipeline.threads,
             depth,
             raster,
+            capture_render,
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
