@@ -931,8 +931,12 @@ pub(crate) fn observe_mfx_scene_color(tex: &Arc<MetalTexture>) {
     }
 }
 
+pub(crate) fn scene_roi_tracking() -> bool {
+    capturing() && config().is_some_and(|cfg| cfg.scene_roi)
+}
+
 pub(crate) fn tracked_mfx_scene_color() -> Option<Arc<MetalTexture>> {
-    if !capturing() || !config().is_some_and(|cfg| cfg.scene_roi) { return None; }
+    if !scene_roi_tracking() { return None; }
     last_mfx_scene_color().lock().unwrap_or_else(|e| e.into_inner())
         .as_ref().filter(|tex| !tex.is_evicted()).cloned()
 }
@@ -945,7 +949,7 @@ pub(crate) fn note_scene_color_candidate(
     kind: &'static str,
     details: impl FnOnce() -> String,
 ) {
-    if !capturing() || !config().is_some_and(|cfg| cfg.scene_roi) {
+    if !scene_roi_tracking() {
         return;
     }
     let is_known = last_mfx_scene_color().lock().unwrap_or_else(|e| e.into_inner())
