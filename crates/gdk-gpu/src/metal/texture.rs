@@ -2473,6 +2473,16 @@ fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32
     mip
 }
 
+/// Whether an SRV should be reconstructed when a newly requested mip is
+/// finer than the original SRV minimum, or newly mapped source pages now
+/// permit a finer physical mip than was available at texture creation.
+fn mapped_mip_needs_promotion(
+    base: u32, srv_base: u32, request: u32, cap: u32, first_wrapped: u32, mips: u32,
+) -> bool {
+    (request < srv_base && request.max(cap) < base)
+        || first_wrapped.max(srv_base).max(cap).min(mips.saturating_sub(1)) < base
+}
+
 fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
     if t.base_mip == 0 {
         return false;
@@ -2487,12 +2497,24 @@ fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
     }
     let slices = if t.kind == kind::THREE { 1 } else { t.depth_or_layers.max(1) };
     let wrapped_first = first_wrapped_mip(t.memory, &t.spans, slices, t.mips);
-    let wanted_base = wrapped_first.max(t.srv_base_mip).max(cap_mip).min(t.mips.saturating_sub(1));
-    if wanted_base < t.base_mip {
+    if mapped_mip_needs_promotion(t.base_mip, t.srv_base_mip, req_min_mip, cap_mip, wrapped_first, t.mips) {
         return true;
     }
     t.wrap_epoch.store(ep, Ordering::Relaxed);
     false
+}
+
+/// Called when a live descriptor is reconsidered after a memory-wrap
+/// generation change. Previously mirrored slots can keep a coarse physical
+/// texture view even after finer console mips arrive, because the descriptor
+/// generation itself did not change. Recheck them before the next submission.
+pub(crate) fn live_view_needs_mip_promotion(t: &MetalTexture) -> bool {
+    if t.is_evicted() || t.base_mip == 0 || t.target {
+        return false;
+    }
+    let viewed = t.min_viewed_mip.load(Ordering::Acquire);
+    let requested = if viewed == u8::MAX { t.srv_base_mip } else { u32::from(viewed) };
+    needs_mip_promotion(t, requested)
 }
 
 fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<MetalTexture>> {
@@ -5584,6 +5606,18 @@ mod tests {
             ..map(0, 700, 1)
         };
         assert!(candidates(&[plane, map(a, 990, 0)]).is_empty());
+    }
+
+    #[test]
+    fn newly_mapped_finer_mips_require_recreating_a_trimmed_texture() {
+        // A view of mip 0 was already created, but only mips 3+ were
+        // physically mapped at that point. Mapping mip 1 must rebuild
+        // its Metal texture even though the descriptor words are unchanged.
+        assert!(!mapped_mip_needs_promotion(3, 0, 0, 0, 3, 7));
+        assert!(mapped_mip_needs_promotion(3, 0, 0, 0, 1, 7));
+        assert!(!mapped_mip_needs_promotion(3, 0, 0, 3, 1, 7), "an explicit dimension cap still applies");
+        assert!(mapped_mip_needs_promotion(3, 3, 1, 0, 3, 7), "a finer requested SRV range needs a remake");
+        assert!(!mapped_mip_needs_promotion(3, 3, 3, 0, 1, 7), "coarse-only views need not allocate finer mips");
     }
 
     #[test]
