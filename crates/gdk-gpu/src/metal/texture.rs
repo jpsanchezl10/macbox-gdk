@@ -1286,7 +1286,12 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
     if t.last_used.load(Ordering::Relaxed) != f {
         t.last_used.store(f, Ordering::Relaxed);
     }
-    t.live_slots.fetch_add(1, Ordering::Relaxed);
+    // A texture whose source cannot be write-watched may have changed while
+    // no descriptor named it. The round-robin checksum sweep alone can leave
+    // a newly rebound texture stale for many frames. Recheck it before the
+    // first submission that consumes this binding, but not for every slot
+    // added while it is already live.
+    let became_live = t.live_slots.fetch_add(1, Ordering::AcqRel) == 0;
     if t.follow {
         t.note_named();
     }
@@ -1298,7 +1303,14 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
         q.push(t.clone());
         HAS_NEW_VIEWED.store(true, Ordering::Release);
     }
-    queue_upload(t)
+    let recheck_untracked = became_live
+        && t.tried.load(Ordering::Acquire)
+        && t.tracked_state.load(Ordering::Acquire) == 2;
+    if recheck_untracked {
+        t.checked.store(u64::MAX, Ordering::Release);
+        enqueue_untried(t);
+    }
+    queue_upload(t) || recheck_untracked
 }
 
 /// Queues the upload of a CPU-fed copy never uploaded, or whose memory was
@@ -3494,11 +3506,25 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
     }
 }
 
-/// A checksum of `len` bytes at `at`: a word every 256 bytes of a kernel
-/// copy of them (the title may unmap the memory meanwhile; the copy fails
-/// instead of faulting; reading word by word through the kernel cost tens
-/// of ms per texture); 1 for memory not all there. Only for memory the
-/// write watch does not track.
+/// Digest all bytes copied from untracked title memory. Sampling one word
+/// per 256 bytes silently missed writes confined to the gaps (including
+/// the final bytes of an allocation), leaving a host texture stale until
+/// some other sampled byte happened to change.
+///
+/// Reserve 1 for a failed/unmapped read and 3 for a successfully read
+/// all-zero region; nonzero data uses `hash_bytes` (which returns >= 4).
+/// Distinguishing the two is necessary when a previously unmapped texture
+/// becomes a valid zero-filled allocation.
+fn untracked_digest(bytes: &[u8]) -> u64 {
+    match hash_bytes(bytes) {
+        1 => 3,
+        hash => hash,
+    }
+}
+
+/// Read once through the kernel so concurrent title unmaps cannot fault the
+/// process. The existing frame budget bounds how many untracked textures
+/// are checked; full hashing adds no additional title-memory reads.
 fn sampled_sum(at: usize, len: usize) -> u64 {
     TILED.with(|buf| {
         let mut bytes = buf.borrow_mut();
@@ -3509,12 +3535,7 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
         if !crate::host::read_into(at as *const u8, slice) {
             return 1;
         }
-        let mut sum = 0x9e37_79b9_7f4a_7c15u64;
-        for offset in (0..len.saturating_sub(8)).step_by(256) {
-            let word = u64::from_le_bytes(slice[offset..offset + 8].try_into().unwrap());
-            sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-        }
-        sum | 1
+        untracked_digest(slice)
     })
 }
 
@@ -5464,14 +5485,68 @@ mod tests {
     }
 
     #[test]
-    fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
+    fn untracked_digest_detects_changes_inside_sample_gaps_and_at_last_byte() {
         let mut bytes = vec![0u8; 8192];
-        let a = sampled_sum(bytes.as_ptr() as usize, bytes.len());
-        bytes[256] = 1;
-        let b = sampled_sum(bytes.as_ptr() as usize, bytes.len());
-        assert_ne!(a, b);
-        assert_ne!(a, 0);
-        assert_ne!(b, 0);
+        let zero = untracked_digest(&bytes);
+        assert_eq!(zero, 3, "valid zero data must differ from the unreadable sentinel");
+        for at in [0, 8, 15, 17, 255, 256, 263, 264, 511, 8191] {
+            bytes[at] = 0x80;
+            let changed = untracked_digest(&bytes);
+            assert_ne!(changed, zero, "change at offset {at} was missed");
+            assert!(changed >= 4, "nonzero data must not use a reserved sentinel");
+            bytes[at] = 0;
+        }
+        for len in [0usize, 1, 7, 8, 9, 31, 32, 257, 8192] {
+            assert_eq!(untracked_digest(&bytes[..len]), 3);
+            if len > 0 {
+                bytes[len - 1] = 1;
+                assert_ne!(untracked_digest(&bytes[..len]), 3, "last-byte change at length {len}");
+                bytes[len - 1] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn untracked_checksum_reacts_to_changes_outside_old_sample_positions() {
+        let mut bytes = vec![0u8; 8192];
+        let baseline = sampled_sum(bytes.as_ptr() as usize, bytes.len());
+        assert_eq!(baseline, 3);
+        bytes[255] = 1;
+        let changed = sampled_sum(bytes.as_ptr() as usize, bytes.len());
+        assert_ne!(baseline, changed, "unsampled offset must invalidate an untracked copy");
+        bytes[255] = 0;
+        bytes[bytes.len() - 1] = 1;
+        assert_ne!(baseline, sampled_sum(bytes.as_ptr() as usize, bytes.len()), "final byte must be included");
+    }
+
+    #[test]
+    fn rebinding_an_untracked_texture_queues_a_refresh_once() {
+        let Some(_) = super::super::metal() else {
+            println!("SKIPPED rebinding_an_untracked_texture_queues_a_refresh_once: no Metal bridge");
+            return;
+        };
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let (t, _mem) = follow_texture(128, 1, 1, false, 0, false);
+        t.tried.store(true, Ordering::Release);
+        t.tracked_state.store(2, Ordering::Release);
+        t.checked.store(42, Ordering::Release);
+
+        assert!(add_slot(&t), "first bind of a previously uploaded untracked texture must wait for its recheck");
+        assert!(queued(&t), "the recheck must reach the upload queue");
+        assert_eq!(t.checked.load(Ordering::Acquire), u64::MAX);
+        let once = drain_untried();
+        assert_eq!(once.len(), 1);
+        assert!(!add_slot(&t), "additional live slots must not repeatedly request the same checksum");
+        assert!(!queued(&t));
+        remove_slot(&t);
+        remove_slot(&t);
+
+        assert!(add_slot(&t), "the next transition from zero live slots must recheck again");
+        assert!(queued(&t));
+        remove_slot(&t);
+        drop(once);
+        test_done(&t);
+        fm::force(None);
     }
 
     #[test]
