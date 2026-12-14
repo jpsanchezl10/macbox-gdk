@@ -55,6 +55,7 @@ const MAX_MFX_WAIT_PRESENTS: u8 = 6;
 const DEFAULT_IO_MAX_TEX: u64 = 10;
 const DEFAULT_IO_MAX_MIB: u64 = 32;
 const MAX_IO_NOTES: usize = 192;
+const MAX_IO_WRITER_HANDLES: usize = 4096;
 
 const TRACE_SHADOW: u8 = 1;
 const TRACE_RG11: u8 = 2;
@@ -616,6 +617,10 @@ struct SnapState {
     io_readbacks: usize,
     io_bytes: usize,
     io_missing: usize,
+    /// Last *recorded* compute writer, not an execution-order guarantee.
+    io_writer_hints: std::collections::HashMap<Handle, String>,
+    io_writer_overflow: usize,
+    io_unknown_writes: usize,
     metal_reserved_slots: usize,
     metal_reserved_bytes: usize,
     metal_skips: std::collections::BTreeMap<&'static str, usize>,
@@ -857,6 +862,34 @@ pub(crate) fn note_metal_io_binding(note: String, unresolved: bool) {
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     if unresolved { g.io_missing += 1; }
     if g.io_notes.len() < MAX_IO_NOTES { g.io_notes.push(note); }
+}
+
+/// Opt-in producer breadcrumbs from the existing compute-wave access
+/// planner. These are only statically resolved compute writes in recording
+/// order, NOT a complete GPU execution ledger (no draws, copies, uploads).
+pub(crate) fn metal_io_tracking() -> bool {
+    capturing() && config().is_some_and(|c| c.io_pipe.is_some())
+}
+
+pub(crate) fn note_metal_io_compute_writers(pipeline: This, handles: &[Handle], unknown: bool) {
+    if !metal_io_tracking() || (handles.is_empty() && !unknown) { return; }
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if unknown { g.io_unknown_writes += 1; }
+    if handles.is_empty() { return; }
+    let label = crate::pipeline::stage_label(pipeline);
+    for &handle in handles {
+        if handle == 0 { continue; }
+        if !g.io_writer_hints.contains_key(&handle) && g.io_writer_hints.len() >= MAX_IO_WRITER_HANDLES {
+            g.io_writer_overflow += 1;
+            continue;
+        }
+        g.io_writer_hints.insert(handle, label.clone());
+    }
+}
+
+pub(crate) fn metal_io_writer_hint(handle: Handle) -> Option<String> {
+    let g = state().lock().unwrap_or_else(|e| e.into_inner());
+    g.io_writer_hints.get(&handle).cloned()
 }
 
 /// Small independent input/output budget; the regular frame budget
@@ -1165,6 +1198,8 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         let _ = writeln!(summary, "io_target={target} claimed={} readbacks={} bytes={} missing={} max_tex={} max_mib={}",
             taken.io_claimed, taken.io_readbacks, taken.io_bytes, taken.io_missing,
             cfg.io_max_tex, cfg.io_max_bytes >> 20);
+        let _ = writeln!(summary, "io_writer_coverage=recorded_static_compute_only tracked={} map_overflow={} unknown_compute_writes={}",
+            taken.io_writer_hints.len(), taken.io_writer_overflow, taken.io_unknown_writes);
         for note in &taken.io_notes { let _ = writeln!(summary, "io {note}"); }
     }
     let _ = writeln!(summary, "capture_window={}..={} reserved_slots={} reserved_bytes={} max_slots={} max_mib={}",
