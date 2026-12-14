@@ -5612,6 +5612,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gpu_content_preservation_rejects_aliases_and_inflight_writers() {
+        let frame = 101;
+        assert!(preservation_safe(42, 42, true, 100, frame, 1, 0),
+            "a completed single-owner GPU write is safe to migrate");
+        assert!(!preservation_safe(42, 99, true, 100, frame, 1, 0),
+            "another D3D12 resource over the same memory must not inherit pixels");
+        assert!(!preservation_safe(0, 42, true, 100, frame, 1, 0),
+            "a memory key shared by distinct resource objects is ambiguous");
+        assert!(!preservation_safe(42, 42, false, 100, frame, 1, 0),
+            "CPU-fed resources must reload title memory, not copy GPU data");
+        assert!(!preservation_safe(42, 42, true, u64::MAX, frame, 1, 0),
+            "an allocated render target is not proof of an actual GPU write");
+        assert!(!preservation_safe(42, 42, true, frame, frame, 1, 0),
+            "a writer recorded in the current frame may precede the copy in the same list");
+        assert!(!preservation_safe(42, 42, true, 100, frame, 2, 0),
+            "a recording or in-flight segment still owns the source Arc");
+        assert!(!preservation_safe(42, 42, true, 100, frame, 1, 1),
+            "a live bindless slot is an in-flight alias risk");
+    }
+
+    #[test]
+    fn compatible_gpu_texture_remake_encodes_ordered_copy_and_keeps_both_allocations() {
+        needs_bridge!("compatible_gpu_texture_remake_encodes_ordered_copy_and_keeps_both_allocations");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let res = crate::resource::test_texture(128, 128, 28, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("texture desc");
+        desc.flags = RENDER_TARGET;
+        let old = Arc::new(make(0x6100_0000, &desc, 0, 0).expect("original RT"));
+        let new = Arc::new(make(0x6100_0000, &desc, 0x10, 0).expect("usage-upgraded RT"));
+        let plan = compatible_copy_plan(&old, &new).expect("exact same logical pixel layout");
+        assert_eq!(plan, vec![PreserveRegion { src_mip: 0, dst_mip: 0, slice: 0, size: [128, 128, 1] }]);
+        let mut incompatible = make(0x6100_0000, &desc, 0, 0).expect("incompatible candidate");
+        incompatible.base_mip = 1;
+        assert!(compatible_copy_plan(&old, &incompatible).is_none(), "missing finer mip cannot be filled");
+        incompatible.base_mip = 0;
+        incompatible.console_format = 87;
+        assert!(compatible_copy_plan(&old, &incompatible).is_none(), "different format is not a transparent remake");
+
+        old.logical_owner.store(0x55, Ordering::Release);
+        note_logical_owner(&old, 0x66);
+        assert_eq!(old.logical_owner.load(Ordering::Acquire), 0);
+        note_logical_owner(&old, 0x55);
+        assert_eq!(old.logical_owner.load(Ordering::Acquire), 0, "alias ambiguity is irreversible");
+
+        new.preserve_pending.store(true, Ordering::Release);
+        let refs = (Arc::strong_count(&old), Arc::strong_count(&new));
+        {
+            let mut queue = PENDING_PRESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            queue.push(PendingPreservation { old: old.clone(), new: new.clone(), plan });
+            HAS_PENDING_PRESERVATIONS.store(true, Ordering::Release);
+        }
+        let mut stream = Stream::default();
+        let keeper = emit_pending_preservations(&mut stream).expect("scheduled copy");
+        assert_eq!(stream.words()[0] & 0xffff, super::super::stream::Kind::CopyTexture as u64);
+        assert_eq!(stream.words()[16] & 0xffff, super::super::stream::Kind::Barrier as u64);
+        assert!(Arc::strong_count(&old) > refs.0 && Arc::strong_count(&new) > refs.1,
+            "source and replacement must both remain alive through the submission");
+        assert!(preservation_pending(&new), "descriptor must stay GPU-late until completion");
+        keeper.complete_preservations();
+        assert!(!preservation_pending(&new), "only GPU completion releases the descriptor gate");
+        drop(keeper);
+        assert_eq!(Arc::strong_count(&old), refs.0);
+        assert_eq!(Arc::strong_count(&new), refs.1);
+    }
+
+    #[test]
     fn queued_texture_reenqueue_waits_for_drain_lock_and_is_not_lost() {
         needs_bridge!("queued_texture_reenqueue_waits_for_drain_lock_and_is_not_lost");
         let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
