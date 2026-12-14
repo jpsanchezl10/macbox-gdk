@@ -163,7 +163,7 @@ function keepNavFocus(){var list=elements();if(list.length===0)return;if(nav>=li
 function move(delta){var list=elements();nav=(nav+delta+list.length)%list.length;keepNavFocus()}
 function selected(){return elements()[nav]}
 function change(d,delta){if(!d||d.path){return}if(d.key==='preset'){var opts=d.options.map(function(a){return a[0]});var n=opts.indexOf(state.preset);state.preset=opts[(n+delta+opts.length)%opts.length];state.overrides={};toast('Preset applied; custom overrides reset');save();render();return}
-var choices=d.options.map(function(o){return o[0]});var current=valueOf(d);var index=choices.indexOf(current);var next=choices[((index<0?0:index)+delta+choices.length)%choices.length];state.overrides[d.key]=next;save();render()}
+var choices=d.options.map(function(o){return o[0]});var current=valueOf(d);var index=choices.indexOf(current);var next=choices[((index<0?0:index)+delta+choices.length)%choices.length];if(next==='Auto'){delete state.overrides[d.key]}else{state.overrides[d.key]=next}save();render()}
 function act(name,key){if(launching)return;if(name==='launch'){if(!state.gamePath){toast('Select a game executable before launching');return}save();launching=true;toast('Starting MacBox GDK…');host('launch',{state:{gamePath:state.gamePath,preset:state.preset,overrides:state.overrides}});return}if(name==='pick'){host('pickGame');return}if(name==='reset'){state.overrides={};save();toast('Custom settings cleared; preset defaults restored');render();return}if(name==='option'){var d=defFor(key);if(!d)return;if(d.path){host('pickPath',{key:key,file:!!d.file});return}change(d,1)}}
 window.macboxAction=act;
 window.macboxSelectCategory=function(cat){section=cat;nav=categories.findIndex(function(c){return c.id===cat});render()};
@@ -179,6 +179,7 @@ else if(action==='select'){var el=selected();if(!el)return;if(el.dataset.nav==='
 else if(action==='back'){section='quick';nav=0;render()}
 else if(action==='nextTab'||action==='previousTab'){var n=categories.findIndex(function(c){return c.id===section});window.macboxSelectCategory(categories[(n+(action==='nextTab'?1:-1)+categories.length)%categories.length].id)}
 }
+document.addEventListener('pointerdown',function(e){var el=e.target.closest('[data-nav]');if(el){var i=elements().indexOf(el);if(i>=0){nav=i;keepNavFocus()}}},true);
 document.addEventListener('keydown',function(e){var key={'ArrowUp':'up','ArrowDown':'down','ArrowLeft':'left','ArrowRight':'right','Enter':'select',' ':'select','Escape':'back'}[e.key];if(key){e.preventDefault();handle(key)}else if(e.key==='PageDown'){e.preventDefault();handle('nextTab')}else if(e.key==='PageUp'){e.preventDefault();handle('previousTab')}},true);
 host('ready');render();
 })();
