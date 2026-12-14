@@ -959,6 +959,8 @@ pub(crate) fn enqueue_scene_color_writer_roi(
         || tex.is_evicted()
         || tex.kind != crate::metal::texture::kind::TWO
         || tex.depth_or_layers != 1 || tex.samples != 1 || tex.base_mip != 0
+        // These exact screen coordinates are established for 1280x720 only.
+        || tex.width != 1280 || tex.height != 720
         || tex.format != format::mtl::RGBA16_FLOAT
         || !scene_roi_bounds_fit(tex.width, tex.height)
     {
