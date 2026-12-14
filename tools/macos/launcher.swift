@@ -20,6 +20,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
     private var window: NSWindow!
     private var web: WKWebView!
     private var launching = false
+    private var gameProcess: Process?
 
     init(root: URL, initialGame: String?) {
         self.root = root
@@ -50,7 +51,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
 
     private static let presets: Set<String> = ["low-ram", "balanced", "high", "quality", "bench"]
     private static let toggleKeys: Set<String> = [
-        "shvi", "fg", "fullscreen", "hud", "retina", "rtCompress", "paired",
+        "shvi", "titleRelaunch", "fg", "fullscreen", "hud", "retina", "rtCompress", "paired",
         "fault", "readWatch", "hwRT", "steerRamp", "mute", "gpuDebug",
         "diagnostics", "prewarm"
     ]
@@ -110,6 +111,17 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    // Keep the launcher process alive (with its window hidden) while the Wine
+    // runner is executing. This retains ownership of the game session and
+    // prevents the Terminal prompt from returning with an orphaned child.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let gameProcess, gameProcess.isRunning {
+            gameProcess.terminate()
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         sendInitialState()
@@ -255,6 +267,10 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
         // The menu is authoritative: environment flags from a past shell must
         // not silently re-enable third-party DLL loading.
         env["MACBOX_SHVI"] = settings.overrides["shvi"] == "1" ? "1" : "0"
+        // Explicitly suppress title-triggered restarts unless the user opts in.
+        // Otherwise an in-title exit can spawn another Wine runner indefinitely.
+        env["MACBOX_TITLE_RELAUNCH"] = settings.overrides["titleRelaunch"] == "1" ? "1" : "0"
+        env.removeValue(forKey: "MACBOX_TITLE_RELAUNCH_COUNT")
         for (key, value) in settings.overrides.sorted(by: { $0.key < $1.key }) {
             guard key != "shvi" else { continue }
             switch key {
@@ -308,14 +324,23 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
         process.standardError = FileHandle.standardError
         process.standardInput = FileHandle.standardInput
         do {
-            try process.run()
             launching = true
-            // The title creates its own Wine/Metal window. Do not claim to
-            // transfer the NSWindow: closing only this prelaunch surface avoids
-            // covering the game's window when it becomes available.
+            // The window handoff is visual only. Retain this native process
+            // until the child exits, so Ctrl+C, normal exit and ownership of
+            // the game process don't disappear with the launcher.
+            process.terminationHandler = { [weak self] finished in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    NSLog("MacBox game exited (%d)", finished.terminationStatus)
+                    self.gameProcess = nil
+                    NSApp.terminate(nil)
+                }
+            }
+            try process.run()
+            gameProcess = process
             window.orderOut(nil)
-            NSApp.terminate(nil)
         } catch {
+            launching = false
             setError("Could not launch MacBox: " + error.localizedDescription)
         }
     }
