@@ -5515,7 +5515,8 @@ mod tests {
         let changed = sampled_sum(bytes.as_ptr() as usize, bytes.len());
         assert_ne!(baseline, changed, "unsampled offset must invalidate an untracked copy");
         bytes[255] = 0;
-        bytes[bytes.len() - 1] = 1;
+        let last = bytes.len() - 1;
+        bytes[last] = 1;
         assert_ne!(baseline, sampled_sum(bytes.as_ptr() as usize, bytes.len()), "final byte must be included");
     }
 
