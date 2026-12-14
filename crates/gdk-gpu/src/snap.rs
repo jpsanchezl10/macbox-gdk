@@ -44,6 +44,9 @@ const MAX_BIN_WRITE: usize = 256 * 1024;
 const MAX_SHADOW_TRACE: usize = 1024;
 const MAX_PASS_TRACE: usize = 512;
 const MAX_RF_DOWNLOADS: usize = 24;
+/// Synthetic pipeline identity for the native MetalFX upscaler boundary.
+pub(crate) const MFX_SNAPSHOT_PIPE: u64 = 0x4d46_585f_5550_5343;
+const MAX_MFX_RAW_BYTES: usize = 32 << 20;
 
 const TRACE_SHADOW: u8 = 1;
 const TRACE_RG11: u8 = 2;
@@ -58,6 +61,7 @@ struct SnapConfig {
     pipes: Vec<(String, bool)>,
     shadows: bool,
     trace: u8,
+    mfx_boundary: bool,
     auto_every: u64,
     auto_after: u64,
     auto_max: u64,
@@ -69,6 +73,10 @@ fn bounded_env_u64(name: &str, default: u64, max: u64) -> u64 {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(default)
         .min(max)
+}
+
+fn mfx_capture_opted_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 fn config() -> Option<&'static SnapConfig> {
@@ -113,6 +121,7 @@ fn config() -> Option<&'static SnapConfig> {
                 _ => {}
             }
         }
+        let mfx_boundary = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_MFX").ok().as_deref());
         let auto_every = bounded_env_u64("MACBOX_SNAP_AUTO_EVERY", 0, 1_000_000);
         let auto_after = bounded_env_u64("MACBOX_SNAP_AUTO_AFTER", 90, 1_000_000);
         let auto_max = bounded_env_u64("MACBOX_SNAP_AUTO_MAX", 48, 120);
@@ -123,12 +132,13 @@ fn config() -> Option<&'static SnapConfig> {
             pipes = ?pipes.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
             shadows,
             trace,
+            mfx_boundary,
             auto_every,
             auto_after,
             auto_max,
             "MACBOX_SNAP enabled (manual go trigger or bounded automatic capture)"
         );
-        Some(SnapConfig { dir, pipes, shadows, trace, auto_every, auto_after, auto_max })
+        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, auto_every, auto_after, auto_max })
     })
     .as_ref()
 }
@@ -513,6 +523,8 @@ struct SnapState {
     seen_used_pipes: std::collections::HashSet<u64>,
     seen_rf_keys: std::collections::HashSet<(u64, u64)>,
     rf_downloads: usize,
+    mfx_claimed: bool,
+    mfx_notes: Vec<String>,
 }
 
 pub(crate) fn trace_shadow(line: String) {
@@ -586,6 +598,62 @@ pub(crate) fn claim_rf_download(pipe_hash: u64, tex_handle: u64) -> Option<usize
     let ord = g.next_ord;
     g.next_ord += 1;
     Some(ord)
+}
+
+/// Reserve only the first upscale in the captured frame, bounding readback cost.
+fn reserve_mfx_upscale(state: &mut SnapState) -> Option<usize> {
+    if state.mfx_claimed {
+        return None;
+    }
+    state.mfx_claimed = true;
+    let ord = state.next_ord;
+    state.next_ord += 1;
+    Some(ord)
+}
+
+/// Opt-in evidence from both sides of native MetalFX temporal/spatial scaling.
+/// The actual texture downloads are inserted into the existing ordered stream.
+pub(crate) fn claim_mfx_upscale(desc: &crate::external::TemporalUpscale) -> Option<usize> {
+    if !capturing() || !config().is_some_and(|cfg| cfg.mfx_boundary) {
+        return None;
+    }
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    let ord = reserve_mfx_upscale(&mut g)?;
+    let mode = match (desc.flags >> 18) & 3 {
+        0 => "temporal",
+        1 => "spatial",
+        2 => "bilinear",
+        _ => "unknown",
+    };
+    g.calls.push(CallEntry {
+        ord,
+        pipe_hash: MFX_SNAPSHOT_PIPE,
+        pipe_label: "native:K_TEMPORAL_UPSCALE".to_owned(),
+        kind_tag: "mfx_upscale",
+        work: 1,
+        render: None,
+    });
+    g.mfx_notes.push(format!(
+        "dispatch ord={ord} mode={mode} input={}x{} output={}x{} max_render={}x{} flags={:#x} reset={} jitter={:?} motion_scale={:?} pre_exposure={} sharpness={}",
+        desc.input_size[0], desc.input_size[1],
+        desc.output_size[0], desc.output_size[1],
+        desc.max_render[0], desc.max_render[1],
+        desc.flags, (desc.flags & (1 << 16)) != 0,
+        desc.jitter, desc.mv_scale, desc.pre_exposure, desc.sharpness,
+    ));
+    Some(ord)
+}
+
+/// Avoid interpreting an unsupported format or failed allocation as a clean input.
+pub(crate) fn note_mfx_resource(tag: &str, tex: &MetalTexture, captured: bool) {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if g.mfx_claimed && g.mfx_notes.len() < 12 {
+        g.mfx_notes.push(format!(
+            "{tag} h={:#x} {}x{}x{} metal_format={} console_format={} captured={captured}",
+            tex.handle, tex.width, tex.height, tex.depth_or_layers,
+            tex.format, tex.console_format,
+        ));
+    }
 }
 
 static STATE: OnceLock<Mutex<SnapState>> = OnceLock::new();
@@ -827,6 +895,12 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         crate::descriptor::metal::mip_slot_refreshes()
     );
     let _ = writeln!(summary, "texture_cache {}", crate::metal::texture::debug_stats());
+    if !taken.mfx_notes.is_empty() {
+        let _ = writeln!(summary, "\n=== METALFX UPSCALE BOUNDARY ===");
+        for note in &taken.mfx_notes {
+            let _ = writeln!(summary, "{note}");
+        }
+    }
     let _ = writeln!(summary, "\n=== MATCHED CALLS ===");
     for c in &taken.calls {
         let _ = writeln!(
@@ -965,6 +1039,15 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         let bytes = unsafe { std::slice::from_raw_parts(t.buf_cpu.0.cast_const(), t.total_bytes) };
         let desc = save_texture_slices(&out_dir, &name, t.w, t.h, t.slices, t.pix_fmt, t.pitch, t.slice_bytes, bytes, false);
         let _ = writeln!(summary, "tex {name} ({}): {desc}", t.pipe_label);
+        // PNG display conversion loses HDR, signed motion and depth values.
+        // Save the original padded readback bytes only for explicitly opted-in MFX captures.
+        if t.tag.starts_with("mfx-") && t.total_bytes <= MAX_MFX_RAW_BYTES {
+            let raw_name = format!("{name}.raw");
+            match std::fs::write(out_dir.join(&raw_name), bytes) {
+                Ok(()) => { let _ = writeln!(summary, "  raw={raw_name} row_pitch={} slice_bytes={}", t.pitch, t.slice_bytes); }
+                Err(err) => { let _ = writeln!(summary, "  raw_write_failed={err}"); }
+            }
+        }
         defer_metal_free(frame.saturating_add(8), t.buf_handle);
     }
 
@@ -2404,6 +2487,24 @@ fn has_stage_prefix(s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mfx_boundary_capture_is_explicitly_opted_in() {
+        assert!(!mfx_capture_opted_in(None));
+        assert!(!mfx_capture_opted_in(Some("0")));
+        assert!(!mfx_capture_opted_in(Some("false")));
+        assert!(mfx_capture_opted_in(Some("1")));
+        assert!(mfx_capture_opted_in(Some(" YES ")));
+    }
+
+    #[test]
+    fn mfx_boundary_is_reserved_only_once_per_snapshot() {
+        let mut state = SnapState::default();
+        assert_eq!(reserve_mfx_upscale(&mut state), Some(0));
+        assert_eq!(reserve_mfx_upscale(&mut state), None);
+        assert_eq!(state.next_ord, 1);
+        assert_eq!(reserve_mfx_upscale(&mut SnapState::default()), Some(0));
+    }
 
     #[test]
     fn triggering_capture_enters_warmup_so_present_can_advance() {
