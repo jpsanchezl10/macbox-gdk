@@ -414,8 +414,11 @@ before attributing causality.
 
 **Limits:** An alternated/recreated physical scene-color target may not
 match the previous MetalFX input; then `scene_roi captured=0` honestly
-reports no evidence. This diagnostic does not attribute dynamic/bindless
-compute writes, copy/resolve operations, clear-only render-target passes,
+reports no evidence and marks the capture partial. Copy, resolve, RTV clear
+and UAV clear requests can appear as `candidate_request_only` metadata;
+**none of these requests is confirmed to have executed or to be the first
+writer**, and they do not receive an extra GPU readback. This diagnostic
+cannot attribute dynamic/bindless compute writes, unseen physical aliases,
 or texture uploads. It cannot prove correct barriers, resource aliasing,
 source texture contents, or a repaired visual output. It also cannot
 magically eliminate the one-time manual capture stall. Do not enable it
