@@ -5288,11 +5288,13 @@ impl Recording {
         self.flush_compute_wave();
         self.flush_clears_for(src.resource);
         self.flush_clears_for(dst.resource);
-        if let Some(to) = crate::metal::texture::texture(dst.resource) {
-            crate::snap::note_scene_color_candidate(&to, "copy_region_requested", || {
-                format!("dst_res={:#x} dst_kind={} dst_sub={} src_res={:#x} src_kind={} at={at:?} box={source_box:?}",
-                    dst.resource as usize, dst.kind, dst.footprint.offset, src.resource as usize, src.kind)
-            });
+        if crate::snap::scene_roi_tracking() {
+            if let Some(to) = crate::metal::texture::texture(dst.resource) {
+                crate::snap::note_scene_color_candidate(&to, "copy_region_requested", || {
+                    format!("dst_res={:#x} dst_kind={} dst_sub={} src_res={:#x} src_kind={} at={at:?} box={source_box:?}",
+                        dst.resource as usize, dst.kind, dst.footprint.offset, src.resource as usize, src.kind)
+                });
+            }
         }
         const FOOTPRINT: u32 = 1;
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
@@ -5592,11 +5594,13 @@ impl Recording {
     /// `ResolveSubresource`: resolves multisampled `src` (`src_sub`) into
     /// single-sampled `dst` (`dst_sub`) with optional DXGI `format`.
     fn resolve_subresource(&mut self, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) -> bool {
-        if let Some(to) = crate::metal::texture::texture(dst) {
-            crate::snap::note_scene_color_candidate(&to, "resolve_requested", || {
-                format!("dst_res={:#x} dst_sub={dst_sub} src_res={:#x} src_sub={src_sub} format={format}",
-                    dst as usize, src as usize)
-            });
+        if crate::snap::scene_roi_tracking() {
+            if let Some(to) = crate::metal::texture::texture(dst) {
+                crate::snap::note_scene_color_candidate(&to, "resolve_requested", || {
+                    format!("dst_res={:#x} dst_sub={dst_sub} src_res={:#x} src_sub={src_sub} format={format}",
+                        dst as usize, src as usize)
+                });
+            }
         }
         let (Some((from, src_level, src_slice, _)), Some((to, dst_level, dst_slice, _))) =
             (texture_at(src, src_sub), texture_at(dst, dst_sub))
