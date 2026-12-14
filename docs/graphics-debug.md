@@ -358,6 +358,56 @@ The owner must confirm the artifact disappears, with MetalFX on and off,
 before the rendering issue can be marked fixed.
 
 
+## Corrective source changes — mixed-domain barriers and coherent descriptors
+
+Branch: `fix/gfx-upstream-resource-correctness-20261214`
+
+Capture 7 shows a defective pre-render-pass 128x128 scene-color tile at
+1280x720. It does **not** establish the shader or synchronization operation
+that first wrote the tile, so the corrections below are based on independently
+verifiable source invariants. Neither is claimed to be the proven origin of the
+observed artifact.
+
+1. **Compute-wave implicit-barrier suppression:** Previously the recorder
+   could set `DISPATCH_NO_IMP_BARRIER` whenever *any* explicit compute barrier
+   had been emitted, even if the current dispatch conflicted in both buffer
+   and texture domains and the explicit barrier covered only one. The bridge
+   could then omit its implicit barrier for the uncovered domain. The recorder
+   now suppresses the implicit barrier only when every conflicting domain has
+   explicit coverage (or there is no conflict). A regression test covers
+   both partial and full scopes.
+2. **Coherent static descriptor hazard identities:** Previously
+   `MetalHeap::slot_resource()` loaded the physical texture root and its
+   24-byte entry without the stripe lock used for descriptor updates, and
+   could trust stale entries while an asynchronous GPU-late publication was
+   pending. The read now uses the descriptor's stripe lock; pending late
+   publications are classified as unknown resources, causing conservative
+   compute hazard handling. Existing late-descriptor regression coverage was
+   extended to require unknown identities during pending publication and
+   correct identities after completion.
+
+This deliberately does **not** rewrite shader math, bindless indexing,
+texture layout, render-pass load actions, or MetalFX. Capturing the first
+corrupt pixel writer remains a separate question.
+
+### Owner verification (no new GPU capture required)
+
+```sh
+cd ~/macbox-gdk
+git fetch origin
+git switch fix/gfx-upstream-resource-correctness-20261214
+git pull --ff-only origin fix/gfx-upstream-resource-correctness-20261214
+./macbox.sh --fg --stats 2 --log info
+```
+
+Revisit the same camera position and materials that previously displayed
+the screen-aligned square. Report whether it **disappears, changes, or remains
+unchanged**, and note obvious changes in frame rate or GPU warnings. If the
+square persists, the next engineering step is an upstream source-level
+audit of the tile-producing shader and its actual descriptors—not blindly
+adding more global barriers. No runtime tests, builds or gameplay verification
+have been executed as part of these repository edits.
+
 ## Scene-color first-writer ROI probe (opt-in; 128x128 tile)
 
 Capture 5 established a hard-edged bad tile at X=384..511, Y=384..511
