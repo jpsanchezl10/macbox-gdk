@@ -562,9 +562,9 @@ if [ "$DEBUG_CAPTURE" -eq 1 ]; then
     # alongside other runtime data; never overwrite a previous session.
     DEBUG_BUNDLE="${MACBOX_GPU_DEBUG_DIR:-$HOME/Library/Logs/macbox-gdk/graphics-debug/session-$(date +%Y%m%d-%H%M%S)-$$}"
     export MACBOX_SNAP_DIR="Z:$(printf '%s' "$DEBUG_BUNDLE" | tr '/' '\\')"
-    MACBOX_SNAP_AUTO_EVERY="${MACBOX_SNAP_AUTO_EVERY:-450}"
+    MACBOX_SNAP_AUTO_EVERY="${MACBOX_SNAP_AUTO_EVERY:-0}"
     MACBOX_SNAP_AUTO_AFTER="${MACBOX_SNAP_AUTO_AFTER:-90}"
-    MACBOX_SNAP_AUTO_MAX="${MACBOX_SNAP_AUTO_MAX:-48}"
+    MACBOX_SNAP_AUTO_MAX="${MACBOX_SNAP_AUTO_MAX:-12}"
     MACBOX_SNAP_PIPES="${MACBOX_SNAP_PIPES:-cs:}"
     MACBOX_SNAP_TRACE="${MACBOX_SNAP_TRACE:-shadow,rg11,used}"
     MACBOX_METAL_FRAME_TRACE="${MACBOX_METAL_FRAME_TRACE:-1}"
@@ -588,7 +588,12 @@ if [ "$DEBUG_CAPTURE" -eq 1 ]; then
             *) SCREEN_ONLY_ARMED=false ;;
         esac
         {
-            printf 'capture_version=1\n'
+            printf 'capture_version=2\n'
+            printf 'call_start=%s\n' "${MACBOX_SNAP_CALL_START:-0}"
+            printf 'call_end=%s\n' "${MACBOX_SNAP_CALL_END:-1000000}"
+            printf 'inline_max_tex=%s\n' "${MACBOX_SNAP_MAX_TEX:-48}"
+            printf 'inline_max_mib=%s\n' "${MACBOX_SNAP_MAX_MIB:-192}"
+            printf 'census_only=%s\n' "${MACBOX_SNAP_CENSUS_ONLY:-0}"
             printf 'mfx_boundary=%s\n' "$MFX_CAPTURE_ARMED"
             printf 'screen_only=%s\n' "$SCREEN_ONLY_ARMED"
             printf 'launcher_pid=%s\n' "$"
@@ -601,6 +606,13 @@ if [ "$DEBUG_CAPTURE" -eq 1 ]; then
                 "$MACBOX_SNAP_AUTO_EVERY" "$MACBOX_SNAP_AUTO_AFTER" "$MACBOX_SNAP_AUTO_MAX"
             printf 'Matched shader passes: %s\n' "$MACBOX_SNAP_PIPES"
             printf 'Capture trace: %s\n' "$MACBOX_SNAP_TRACE"
+            printf 'Readback budget: %s textures / %s MiB; ordinal window: %s..%s\n' \
+                "${MACBOX_SNAP_MAX_TEX:-48}" "${MACBOX_SNAP_MAX_MIB:-192}" \
+                "${MACBOX_SNAP_CALL_START:-0}" "${MACBOX_SNAP_CALL_END:-1000000}"
+            printf 'Pass-census only: %s (set MACBOX_SNAP_CENSUS_ONLY=1 to list calls without inline readbacks)\n' \
+                "${MACBOX_SNAP_CENSUS_ONLY:-0}"
+            printf 'To inspect later pixel/composite passes, launch with MACBOX_SNAP_PIPES=cs:,ps: and select MACBOX_SNAP_CALL_START/END.\n'
+            printf 'Automatic snapshots default to off; use capture-upscale.sh to trigger one capture.\n'
             printf 'MFX boundary requested: %s\n' "$MFX_CAPTURE_ARMED"
             printf 'Capture session metadata: capture.meta (generated before title launch)\n'
             printf 'session.log contains runtime diagnostics; metal-snap-* folders contain GPU snapshots.\n'

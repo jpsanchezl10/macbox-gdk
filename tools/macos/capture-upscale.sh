@@ -149,11 +149,28 @@ for file in session.log README.txt capture.meta; do
 done
 (cd "$DIR" && zip -qr "$OUT" "${items[@]}")
 
+STATUS=$(sed -n 's/^capture_status=\\([^ ]*\\).*/\\1/p' "$DIR/$SNAP/summary.txt" | tail -1)
+case "$STATUS" in
+  complete)
+    echo "Capture status: COMPLETE for the selected pass window and filters."
+    ;;
+  partial)
+    echo "WARNING: capture status PARTIAL. Do not treat missing inputs or skipped passes as clean."
+    grep '^capture_skipped ' "$DIR/$SNAP/summary.txt" | head -12 || true
+    grep '^late_readback=' "$DIR/$SNAP/summary.txt" || true
+    ;;
+  *)
+    echo "WARNING: capture completeness is UNKNOWN (missing status marker)."
+    ;;
+esac
 if grep -q '^=== METALFX UPSCALE BOUNDARY ===' "$DIR/$SNAP/summary.txt"; then
-  echo "MFX input/output evidence captured."
+  if grep -q 'enqueued=false' "$DIR/$SNAP/summary.txt"; then
+    echo "WARNING: some MetalFX input/output resources could not be captured."
+  else
+    echo "MetalFX dispatch and available input/output resources were recorded."
+  fi
 else
-  echo "WARNING: no MetalFX dispatch was recorded in this frame."
-  echo "Make a new manual capture while gameplay is rendering the artifact."
+  echo "WARNING: no MetalFX dispatch was recorded in this capture."
 fi
 echo "Capture: $SNAP"
 echo "Upload this file: $OUT"
