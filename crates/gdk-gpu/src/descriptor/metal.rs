@@ -770,6 +770,22 @@ impl MetalHeap {
         (e.gpu, e.view, e.metadata, stride)
     }
 
+    /// The exact physical texture retained by a mirrored descriptor slot.
+    /// This is diagnostic-only: copy the Arc under the descriptor stripe lock
+    /// rather than reconstructing a potentially different texture from its
+    /// title resource address. Used by targeted pre/post-dispatch snapshots.
+    pub(crate) fn snapshot_slot_texture(&self, index: u32) -> Option<Arc<crate::metal::texture::MetalTexture>> {
+        let i = index as usize;
+        if self.sampler || i >= self.count as usize
+            || (self.tex_bits[i >> 6].load(Ordering::Acquire) & (1u64 << (i & 63))) == 0
+        {
+            return None;
+        }
+        let stripe = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)]
+            .lock().unwrap_or_else(|e| e.into_inner());
+        stripe.get(&index).cloned()
+    }
+
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
         let idx = index as usize;
