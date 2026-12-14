@@ -2000,6 +2000,10 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        // A replacement descriptor must not be visible to the GPU until its
+        // ordered content-copy prelude has completed. Keep existing late-slot
+        // semantics (including old-Arc retention) rather than adding a CPU wait.
+        late |= stripe.get(&index).is_some_and(|t| crate::metal::texture::preservation_pending(t));
         self.set_maybe_batched(index, entry, late, old_tex.as_ref(), stripe.get(&index), late_batch);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
