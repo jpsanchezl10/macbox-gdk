@@ -1033,6 +1033,39 @@ mod tests {
     }
 
     #[test]
+    fn particle_alpha_blend_coverage_and_culling_states_survive_translation() {
+        // Synthetic translucent billboards: no title shader, texture, or
+        // pipeline hash is needed to cover the render-state conversion.
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+        g.targets.RTFormats[1] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+        g.samples.Count = 4;
+        g.blend.AlphaToCoverageEnable = true.into();
+        g.blend.IndependentBlendEnable = true.into();
+        let b = &mut g.blend.RenderTarget[0];
+        b.BlendEnable = true.into();
+        b.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        b.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        b.BlendOp = D3D12_BLEND_OP_ADD;
+        b.SrcBlendAlpha = D3D12_BLEND_ONE;
+        b.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        b.RenderTargetWriteMask = 0xF;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_BACK;
+        g.rasterizer.FrontCounterClockwise = true.into();
+        g.rasterizer.DepthClipEnable = false.into();
+
+        let (t, _, _, r) = graphics(&g).expect("valid synthetic alpha-blended pipeline");
+        assert_eq!(t.samples, 4);
+        assert!(t.alpha_to_coverage);
+        assert_eq!(t.blend[0], blend_word(true, [4, 5, 0], [1, 5, 0], 15));
+        assert_eq!(t.blend[1], blend_word(false, [1, 0, 0], [1, 0, 0], 15),
+            "independent targets must not inherit another target's alpha blend");
+        assert_eq!((r.cull, r.winding, r.clip), (2, 1, 1));
+    }
+
+    #[test]
     fn append_aligned_vertex_elements_align_to_four_bytes() {
         use windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
