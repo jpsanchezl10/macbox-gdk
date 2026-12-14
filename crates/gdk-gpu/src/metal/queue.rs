@@ -1108,12 +1108,13 @@ fn workers() {
                             }
                             Err(fail) => {
                                 log_submit_failure(&words, is_compute, false, fail);
-                                // Uploads can be coalesced into a render batch.
-                                // A rejected batch invalidates their already
-                                // prepared content hashes for the next drain.
-                                if !owed.staging.is_empty() {
-                                    super::texture::note_failed_submit();
-                                }
+                                // This batch may contain a coalesced upload
+                                // or a segment's zero-copy upload without a
+                                // staging allocation. Never infer successful
+                                // texture publication from staging length: a
+                                // rejected stream invalidates CPU-fed content
+                                // conservatively on the next preparation pass.
+                                super::texture::note_failed_submit();
                                 None
                             }
                         };
