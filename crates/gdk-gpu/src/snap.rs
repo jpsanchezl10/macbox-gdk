@@ -418,6 +418,18 @@ impl PixFmt {
     }
 }
 
+/// The bridge stores RGB9E5 HDR pixels as R32Uint so shaders can reinterpret
+/// them. For opt-in MFX screenshots, display that storage as actual RGB9E5
+/// instead of misleading grayscale/integer pixels; raw data is unchanged.
+fn capture_pixfmt(mtl_fmt: u64, console_fmt: u32, mfx_boundary: bool) -> Option<(PixFmt, u64)> {
+    let (fmt, bytes) = PixFmt::from_mtl(mtl_fmt)?;
+    if mfx_boundary && mtl_fmt == format::mtl::R32_UINT && console_fmt == 67 {
+        Some((PixFmt::Rgb9e5, bytes))
+    } else {
+        Some((fmt, bytes))
+    }
+}
+
 struct SendPtr(*mut u8);
 // SAFETY: Shared readback buffers are only read after GPU idle at Present.
 unsafe impl Send for SendPtr {}
@@ -634,7 +646,7 @@ pub(crate) fn claim_mfx_upscale(desc: &crate::external::TemporalUpscale) -> Opti
         render: None,
     });
     g.mfx_notes.push(format!(
-        "dispatch ord={ord} mode={mode} input={}x{} output={}x{} max_render={}x{} flags={:#x} reset={} jitter={:?} motion_scale={:?} pre_exposure={} sharpness={}",
+        "dispatch ord={ord} requested_mode={mode} input={}x{} output={}x{} max_render={}x{} flags={:#x} reset={} jitter={:?} motion_scale={:?} pre_exposure={} sharpness={}",
         desc.input_size[0], desc.input_size[1],
         desc.output_size[0], desc.output_size[1],
         desc.max_render[0], desc.max_render[1],
@@ -649,7 +661,7 @@ pub(crate) fn note_mfx_resource(tag: &str, tex: &MetalTexture, captured: bool) {
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     if g.mfx_claimed && g.mfx_notes.len() < 12 {
         g.mfx_notes.push(format!(
-            "{tag} h={:#x} {}x{}x{} metal_format={} console_format={} captured={captured}",
+            "{tag} h={:#x} {}x{}x{} metal_format={} console_format={} enqueued={captured}",
             tex.handle, tex.width, tex.height, tex.depth_or_layers,
             tex.format, tex.console_format,
         ));
@@ -706,7 +718,7 @@ pub(crate) fn enqueue_metal_tex_download(
     tag: String,
     is_rt0: bool,
 ) -> bool {
-    let Some((pix_fmt, bpp)) = PixFmt::from_mtl(tex.format) else {
+    let Some((pix_fmt, bpp)) = capture_pixfmt(tex.format, tex.console_format, tag.starts_with("mfx-")) else {
         return false;
     };
     if tex.samples > 1 || tex.width == 0 || tex.height == 0 {
@@ -2487,6 +2499,13 @@ fn has_stage_prefix(s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mfx_boundary_decodes_packed_hdr_without_changing_raw_storage() {
+        assert_eq!(capture_pixfmt(format::mtl::R32_UINT, 67, true), Some((PixFmt::Rgb9e5, 4)));
+        assert_eq!(capture_pixfmt(format::mtl::R32_UINT, 67, false), Some((PixFmt::R32Uint, 4)));
+        assert_eq!(capture_pixfmt(format::mtl::R32_UINT, 42, true), Some((PixFmt::R32Uint, 4)));
+    }
 
     #[test]
     fn mfx_boundary_capture_is_explicitly_opted_in() {
