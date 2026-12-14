@@ -4669,6 +4669,10 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].top <= 0
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
+            crate::snap::note_scene_color_candidate(&t, "rtv_clear_requested", || {
+                format!("res={:#x} mip={} slice={} full={full_clear} rectangles={} extent={size:?}",
+                    record.resource as usize, a.level, a.slice, rects.len())
+            });
             let first = a.slice;
             if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
                 r.end_pass();
@@ -5284,6 +5288,12 @@ impl Recording {
         self.flush_compute_wave();
         self.flush_clears_for(src.resource);
         self.flush_clears_for(dst.resource);
+        if let Some(to) = crate::metal::texture::texture(dst.resource) {
+            crate::snap::note_scene_color_candidate(&to, "copy_region_requested", || {
+                format!("dst_res={:#x} dst_kind={} dst_sub={} src_res={:#x} src_kind={} at={at:?} box={source_box:?}",
+                    dst.resource as usize, dst.kind, dst.footprint.offset, src.resource as usize, src.kind)
+            });
+        }
         const FOOTPRINT: u32 = 1;
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
@@ -5582,6 +5592,12 @@ impl Recording {
     /// `ResolveSubresource`: resolves multisampled `src` (`src_sub`) into
     /// single-sampled `dst` (`dst_sub`) with optional DXGI `format`.
     fn resolve_subresource(&mut self, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) -> bool {
+        if let Some(to) = crate::metal::texture::texture(dst) {
+            crate::snap::note_scene_color_candidate(&to, "resolve_requested", || {
+                format!("dst_res={:#x} dst_sub={dst_sub} src_res={:#x} src_sub={src_sub} format={format}",
+                    dst as usize, src as usize)
+            });
+        }
         let (Some((from, src_level, src_slice, _)), Some((to, dst_level, dst_slice, _))) =
             (texture_at(src, src_sub), texture_at(dst, dst_sub))
         else {
@@ -5785,6 +5801,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             _ => crate::metal::texture::texture(resource),
         };
         let Some(t) = t else { return };
+        crate::snap::note_scene_color_candidate(&t, "uav_clear_requested", || {
+            format!("res={:#x} rects={} float={float}", resource as usize, rects.len())
+        });
         r.flush_clears_for(resource);
         r.end_pass();
         r.flush_compute_wave();
