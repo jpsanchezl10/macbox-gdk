@@ -64,13 +64,16 @@ verified.
 
 ### 2. Run a title (one command — auto-tuned for your Mac)
 
-`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `--preset high` sits between `balanced` and `quality`: Series S with frame generation, full textures and a 1600x900 window), enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
+The launcher detects your Mac's RAM and suggests the existing presets (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `high` sits between balanced and quality). The native menu is the default when running `./macbox.sh` without arguments. CLI launches remain available and preserve MacBox’s native Apple Metal defaults and cache behavior:
 
 ```bash
-# Easiest: opens a macOS file picker (and remembers your last title next time!)
+# Open the GTA-inspired prelaunch settings menu (remembers your game and flags)
 ./macbox.sh
 
-# Or pass the executable directly (auto-selects the best preset for your Mac)
+# Show the menu for a specific executable
+./macbox.sh menu /path/to/your/title/executable.exe
+
+# Or bypass the menu and pass the executable directly
 ./macbox.sh /path/to/your/title/executable.exe
 
 # Optional: override preset or individual flags
