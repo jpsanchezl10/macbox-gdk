@@ -110,14 +110,19 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
         GCController.startWirelessControllerDiscovery(completionHandler: {})
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    // Ordering the launcher window out during game startup is not a request
+    // to quit the game. A hidden (or closed) launcher must never send SIGTERM
+    // to its owned Wine runner.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return !launching
+    }
 
-    // Keep the launcher process alive (with its window hidden) while the Wine
-    // runner is executing. This retains ownership of the game session and
-    // prevents the Terminal prompt from returning with an orphaned child.
+    // macOS may ask a background/hidden application to terminate. The title
+    // must only end through its own exit path or an explicit user-initiated
+    // process signal; never turn an AppKit lifecycle event into SIGTERM.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if let gameProcess, gameProcess.isRunning {
-            gameProcess.terminate()
+            NSLog("MacBox launcher: ignored application termination request while game PID %d is running", gameProcess.processIdentifier)
             return .terminateCancel
         }
         return .terminateNow
@@ -331,7 +336,14 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
             process.terminationHandler = { [weak self] finished in
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    NSLog("MacBox game exited (%d)", finished.terminationStatus)
+                    switch finished.terminationReason {
+                    case .uncaughtSignal:
+                        NSLog("MacBox game runner terminated by signal %d (PID %d)", finished.terminationStatus, finished.processIdentifier)
+                    case .exit:
+                        NSLog("MacBox game runner exited with status %d (PID %d)", finished.terminationStatus, finished.processIdentifier)
+                    @unknown default:
+                        NSLog("MacBox game runner ended with status %d (PID %d)", finished.terminationStatus, finished.processIdentifier)
+                    }
                     self.gameProcess = nil
                     NSApp.terminate(nil)
                 }
