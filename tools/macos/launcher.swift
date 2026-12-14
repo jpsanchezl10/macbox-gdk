@@ -81,7 +81,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
         config.userContentController.add(self, name: "macbox")
         web = WKWebView(frame: NSRect(x: 0, y: 0, width: 1240, height: 780), configuration: config)
         web.navigationDelegate = self
-        web.setValue(false, forKey: "drawsBackground")
+        web.underPageBackgroundColor = NSColor(calibratedRed: 0.05, green: 0.07, blue: 0.07, alpha: 1)
 
         let rect = NSRect(x: 0, y: 0, width: 1240, height: 780)
         window = NSWindow(
