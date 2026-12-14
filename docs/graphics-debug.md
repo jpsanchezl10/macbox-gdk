@@ -90,3 +90,71 @@ capabilities and substantial memory/disk overhead.
 See [frame-snapshots.md](frame-snapshots.md) for manual triggers and advanced
 pass filters (`MACBOX_SNAP_PIPES=cs:,ps:` captures more pass types at
 significantly higher cost).
+
+
+## Investigating persistent rectangular image tiles (MetalFX boundary capture)
+
+A full-frame screenshot does **not** establish whether the problem starts in
+material rendering, a render-target copy, MetalFX temporal reconstruction,
+or frame generation. Enable the opt-in native upscale-boundary readbacks:
+
+```sh
+cd ~/macbox-gdk
+MACBOX_SNAP_MFX=1 MACBOX_SNAP_AUTO_EVERY=0 \
+  ./macbox.sh --gpu-debug --fg --stats 2 --log info
+```
+
+`MACBOX_SNAP_MFX=1` is deliberately **off by default**, because GPU
+readbacks and raw HDR snapshots are expensive. It captures at most **one**
+upscale dispatch during a triggered frame, independently of
+`MACBOX_SNAP_PIPES`. `MACBOX_SNAP_AUTO_EVERY=0` disables automatic
+snapshots for this targeted test; ordinary `--gpu-debug` behavior is
+unchanged.
+
+While the artifacts are on screen, run in a second Terminal:
+
+```sh
+DIR=$(ls -td "$HOME"/Library/Logs/macbox-gdk/graphics-debug/session-* | head -1)
+rm -f "$DIR/done"
+touch "$DIR/go"
+for i in {1..300}; do
+  [ -s "$DIR/done" ] && break
+  sleep 0.2
+done
+if [ -s "$DIR/done" ]; then
+  SNAP=$(tr '\\' '/' < "$DIR/done" | tail -1 | awk -F/ '{print $NF}')
+  (cd "$DIR" && zip -qr "$HOME/Desktop/macbox-upscale-boundary.zip" "$SNAP" session.log)
+  echo "Saved: $HOME/Desktop/macbox-upscale-boundary.zip"
+else
+  echo "Capture did not complete; inspect $DIR/session.log"
+fi
+```
+
+In the resulting `summary.txt`, look for
+`=== METALFX UPSCALE BOUNDARY ===`. The `mfx-`-tagged captures have
+explicitly named roles:
+
+- `mfx-color-before`: GPU-visible input color immediately before upscaling.
+- `mfx-depth-before`, `mfx-motion-before`: depth and motion inputs, if supplied.
+- `mfx-exposure-before`, `mfx-reactive-before`: optional inputs, if supplied.
+- `mfx-output-after`: destination immediately after the upscale command.
+
+Every successfully captured role has a PNG approximation plus a bounded
+`.raw` file containing the original padded GPU download bytes (up to
+32 MiB per role), which is important for floating-point/HDR and motion
+data. The summary records the row pitch, dimensions, formats, scale,
+jitter, flags, and `captured=false` when a format or allocation cannot
+be read. Do not interpret absent or unsupported inputs as zero-valued
+textures.
+
+**Interpretation:** If tile artifacts are already present in
+`mfx-color-before`, investigate the earlier render/copy/texture path.
+If they first appear in `mfx-output-after`, investigate MetalFX inputs,
+history/reset, motion/depth scaling and output handling. If neither has
+the defects but `present.png` does, investigate the subsequent
+render-target/presentation path. These are hypotheses until the actual
+images are compared. The native boundary capture does not modify scaling,
+history, frame generation, or shader behavior.
+
+Raw captures may include proprietary scene data; review before sharing
+and keep them out of Git.
