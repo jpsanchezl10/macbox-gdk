@@ -2498,7 +2498,7 @@ static TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// Whether `owner` is the sole registered D3D12 *texture* overlapping
-/// `[address, address + bytes)`. A cache key alone is not proof of logical
+/// its full placement. A cache key alone is not proof of logical
 /// identity: the title can create another placed texture at the same memory,
 /// possibly before that alias has ever been bound to Metal.
 ///
@@ -2506,8 +2506,11 @@ static TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>
 /// narrow validation for preserving GPU-only pixels during physical remakes;
 /// it does not change resource creation, alias handling, or memory layout.
 #[cfg(windows)]
-pub(crate) fn sole_texture_owner(address: usize, bytes: u64, owner: usize) -> bool {
-    if owner == 0 || bytes == 0 { return false; }
+pub(crate) fn sole_texture_owner(address: usize, desc: &ResourceDesc, owner: usize) -> bool {
+    if owner == 0 { return false; }
+    // Use the console allocation footprint (including alignment/padding),
+    // not only the bytes actually occupied by texels.
+    let Some(bytes) = footprint(desc).map(|i| i.size) else { return false; };
     let Some(end) = (address as u64).checked_add(bytes) else { return false; };
     let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
     if !map.get(&(address as u64)).is_some_and(|rs| rs.contains(&owner)) {
@@ -3270,10 +3273,9 @@ mod tests {
         let first = test_texture(128, 128, 28, 1);
         let (address, desc) = texture_memory(first).expect("registered resource");
         let addr = address as usize;
-        let len = title_bytes(&desc).expect("known console footprint");
-        assert!(sole_texture_owner(addr, len, first as usize),
+        assert!(sole_texture_owner(addr, &desc, first as usize),
             "one live texture at this memory can own its GPU contents");
-        assert!(!sole_texture_owner(addr, len, 0),
+        assert!(!sole_texture_owner(addr, &desc, 0),
             "unidentified owner cannot authorize GPU-to-GPU migration");
 
         let mut alias = std::ptr::null();
@@ -3282,10 +3284,10 @@ mod tests {
             &RESOURCE_IIDS[0], &mut alias,
         );
         assert_eq!(hr, S_OK);
-        assert!(!sole_texture_owner(addr, len, first as usize),
+        assert!(!sole_texture_owner(addr, &desc, first as usize),
             "a second live placed texture need not have been used by Metal to forbid copying");
         crate::object::release_ref(alias);
-        assert!(sole_texture_owner(addr, len, first as usize),
+        assert!(sole_texture_owner(addr, &desc, first as usize),
             "removing the alias restores the uniqueness check");
 
         let mut overlap = std::ptr::null();
@@ -3294,7 +3296,7 @@ mod tests {
             &RESOURCE_IIDS[0], &mut overlap,
         );
         assert_eq!(hr, S_OK);
-        assert!(!sole_texture_owner(addr, len, first as usize),
+        assert!(!sole_texture_owner(addr, &desc, first as usize),
             "a texture whose start differs but footprint overlaps must also forbid copying");
         crate::object::release_ref(overlap);
         crate::object::release_ref(first);
