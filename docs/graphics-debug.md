@@ -363,9 +363,24 @@ before the rendering issue can be marked fixed.
 Capture 5 established a hard-edged bad tile at X=384..511, Y=384..511
 in 1280x720 RGBA16F **before** temporal resolve and MetalFX. The shader's
 dynamic base-slot candidates do not prove which descriptor the GPU sampled.
-The primary missing evidence is which **upstream writer first made the scene
-color bad**. This probe narrows that question without another full-frame,
-per-draw snapshot.
+
+**Capture 6 (frame 2400) result:** 6/6 scene-color 256x128 ROI snapshots are
+byte-identical to each other **and** exactly match those same pixels in the
+1280x720 pre-MetalFX RGBA16F input. `scene_roi seen=9 captured=6 failed=0`;
+the six captured render-pass labels include textured mesh, skin alpha
+transmission, water resolve, tiled indirect blend and moon. No scene ROI
+copy/resolve/clear request was observed in that capture. It did not identify
+the origin: the **earliest captured post-pass tile was already bad**.
+Do not interpret the first pipeline label as the shader that produced the
+wrong pixels. There are no reported GPU errors or failed uploads in the log.
+
+The next instrumented capture records the **first encountered scene-color
+render-pass load action** and, when its load action is `Load` (0), adds a
+pre-pass ROI readback *before the pass starts*. For `Clear` (1) or `DontCare`
+(2), it records that load action but correctly does **not** treat the old
+texture contents as valid pre-pass evidence. Compare the pre-pass image to
+the first post-pass image to distinguish inherited/stale contents from a
+new write in that pass. This is still a diagnostic, not a rendering fix.
 
 On the dedicated investigation branch:
 
@@ -374,7 +389,7 @@ cd ~/macbox-gdk
 git fetch origin
 git switch fix/metal-scene-color-tile-corruption
 git pull --ff-only origin fix/metal-scene-color-tile-corruption
-MACBOX_SNAP_SCENE_ROI=1 MACBOX_SNAP_SCENE_ROI_START=0 MACBOX_SNAP_SCENE_ROI_MAX=6 \
+MACBOX_SNAP_SCENE_ROI=1 MACBOX_SNAP_SCENE_ROI_START=0 MACBOX_SNAP_SCENE_ROI_MAX=8 \
 MACBOX_SNAP_PIPES=io_probe_only MACBOX_SNAP_MFX=1 MACBOX_SNAP_SCREEN_ONLY=1 \
 MACBOX_SNAP_SHADOWS=0 MACBOX_SNAP_TRACE=none MACBOX_SNAP_AUTO_EVERY=0 \
   ./macbox.sh --gpu-debug --fg --stats 2 --log info
@@ -389,7 +404,8 @@ bash tools/macos/capture-upscale.sh
 ```
 
 The new summary section `COMPLETED SCENE-COLOR WRITER ROI` lists
-`scene_roi` writer hints and exact per-capture physical resource IDs.
+`first_pass_seen`, `prepass_captured`, the first pass's attachment load/store
+actions, `scene_roi` writer hints and exact physical resource IDs.
 Each `io-scene-roi-...` image is a **256x128** crop: **left 128x128 is
 the suspect tile** `[384,512)x[384,512)`, and **right 128x128 is the
 adjacent left control tile** `[256,384)x[384,512)`. Raw half-float
@@ -401,13 +417,15 @@ do not label the first captured writer the origin automatically.
 
 The probe recognizes the actual physical scene-color input of a *previous*
 native MetalFX handoff (not a guessed descriptor candidate), then captures
-that same physical texture **after complete render passes** or after
-**statically resolved** compute UAV writes. It does not sample unfinished
+that same physical texture **before its first valid Load render pass**, **after
+complete render passes**, or after **statically resolved** compute UAV writes. It does not sample unfinished
 render encoders and does not stall at each writer; existing bounded manual
 snapshot completion still waits for the GPU. The default is at most six
 256-KiB crops (1.5 MiB total), using the existing snapshot byte/slot
-reservation. `MACBOX_SNAP_SCENE_ROI_START=N` skips the first N matching
-writer boundaries, and `..._MAX=N` limits the number stored (max 12).
+reservation. The example sets eight crops (2 MiB) to accommodate the
+additional pre-pass sample. `MACBOX_SNAP_SCENE_ROI_START=N` skips the
+first N eligible capture boundaries, including a valid pre-pass sample,
+and `..._MAX=N` limits the number stored (max 12).
 The resulting hints are command-**recording** order, not guaranteed GPU
 execution/submit order; reconcile with completed command-list submissions
 before attributing causality.
