@@ -926,7 +926,7 @@ pub(crate) fn enqueue_metal_io_texture(
         *g.metal_skips.entry("io_budget_or_format").or_default() += 1;
         return false;
     }
-    let ok = enqueue_metal_tex_download(stream, tex, ord, hash, label, tag);
+    let ok = enqueue_metal_tex_download(stream, tex, ord, hash, label, tag, false);
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     if ok {
         g.io_readbacks += 1;
