@@ -2677,6 +2677,16 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) ->
             }
             return Some(t.clone());
         }
+        // A prior migration has not yet completed. Replacing this provisional
+        // backing again could discard the only retained source before the
+        // queued GPU copy. Defer this rare second upgrade instead.
+        if t.preserve_pending.load(Ordering::Acquire) {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("metal: deferred chained physical remake while GPU content preservation is pending");
+            }
+            return None;
+        }
         more = t.usage;
         eff_min_mip = eff_min_mip.min(t.srv_base_mip);
     }
@@ -2804,7 +2814,9 @@ fn compatible_copy_plan(old: &MetalTexture, new: &MetalTexture) -> Option<Vec<Pr
         || old.samples != 1 || new.samples != 1
         || old.width != new.width || old.height != new.height
         || old.depth_or_layers != new.depth_or_layers || old.mips != new.mips
-        || old.base_mip < new.base_mip || format::compressed(old.format)
+        // A newly exposed finer mip has no predecessor to copy from. A
+        // GPU-written texture cannot safely fill it from stale CPU memory.
+        || old.base_mip != new.base_mip || format::compressed(old.format)
     { return None; }
     let mut plan = Vec::new();
     for slice in 0..old.depth_or_layers {
