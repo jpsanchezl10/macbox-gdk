@@ -2508,8 +2508,29 @@ impl Recording {
             colors.clear();
             layers = 1;
         }
+        // The first matching scene-color pass is the one boundary we were
+        // missing in capture (6): its first *post*-pass ROI was already bad.
+        // Capture the incoming pixels only if this pass loads existing contents.
+        // A Clear/DontCare pass instead records its load action as evidence;
+        // sampling its old pixels would be misleading.
+        let scene_prepass = self.scene_roi_pass_color.as_ref().and_then(|scene| {
+            colors.iter().find(|(attachment, _)| attachment.texture == scene.handle)
+                .map(|(attachment, _)| crate::snap::claim_scene_color_first_pass_load(
+                    scene, attachment.load, attachment.store,
+                ))
+        }).unwrap_or(false);
         self.sync_local_dirty_shadows(true);
         self.flush_compute_wave();
+        if scene_prepass {
+            if let Some(scene) = self.scene_roi_pass_color.as_ref() {
+                if crate::snap::enqueue_scene_color_writer_roi(
+                    &mut self.current.stream, scene, 0,
+                    "scene_color_first_pass_input", "before_first_render_pass"
+                ) {
+                    self.current.keep.push(scene.clone());
+                }
+            }
+        }
         self.current.stream.pass(
             &colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
