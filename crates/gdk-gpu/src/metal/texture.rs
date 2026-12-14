@@ -700,20 +700,24 @@ pub(crate) fn evict_unused(frame: u64) {
                     }
                 }
             }
-            i = j;
-        }
-        if !by_remove.is_empty() {
-            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bm) = by.as_mut() {
-                for (mem, k) in by_remove {
-                    if let Some(v) = bm.get_mut(&mem) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            bm.remove(&mem);
+            // Keep the texture shard locked while removing secondary-index
+            // keys. A new resource can reuse the same key as soon as this
+            // shard is unlocked; an index cleanup after that point would
+            // silently unindex the new texture.
+            if !by_remove.is_empty() {
+                let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(bm) = by.as_mut() {
+                    for (mem, k) in by_remove.drain(..) {
+                        if let Some(v) = bm.get_mut(&mem) {
+                            v.retain(|x| *x != k);
+                            if v.is_empty() {
+                                bm.remove(&mem);
+                            }
                         }
                     }
                 }
             }
+            i = j;
         }
         let mut evicted_b = 0u64;
         let mut evicted_trackers = Vec::new();
@@ -772,20 +776,24 @@ pub(crate) fn evict_unused(frame: u64) {
                     }
                 }
             }
-            i = j;
-        }
-        if !by_remove.is_empty() {
-            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bm) = by.as_mut() {
-                for (mem, k) in by_remove {
-                    if let Some(v) = bm.get_mut(&mem) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            bm.remove(&mem);
+            // Keep the texture shard locked while removing secondary-index
+            // keys. A new resource can reuse the same key as soon as this
+            // shard is unlocked; an index cleanup after that point would
+            // silently unindex the new texture.
+            if !by_remove.is_empty() {
+                let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(bm) = by.as_mut() {
+                    for (mem, k) in by_remove.drain(..) {
+                        if let Some(v) = bm.get_mut(&mem) {
+                            v.retain(|x| *x != k);
+                            if v.is_empty() {
+                                bm.remove(&mem);
+                            }
                         }
                     }
                 }
             }
+            i = j;
         }
         if !evicted.is_empty() {
             crate::descriptor::metal::evict_textures(&evicted);
