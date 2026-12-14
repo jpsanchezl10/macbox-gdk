@@ -805,6 +805,16 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         cfg.shadows,
         cfg.trace
     );
+    // Source-level lifecycle evidence alongside frame contents. These are
+    // metadata-only counters, not title memory dumps, and make it possible
+    // to correlate an initially bad material with outstanding texture work.
+    let _ = writeln!(summary, "texture_lifecycle {}", crate::metal::texture::correctness_status());
+    let _ = writeln!(
+        summary,
+        "live_mip_descriptor_refreshes={}",
+        crate::descriptor::metal::mip_slot_refreshes()
+    );
+    let _ = writeln!(summary, "texture_cache {}", crate::metal::texture::debug_stats());
     let _ = writeln!(summary, "\n=== MATCHED CALLS ===");
     for c in &taken.calls {
         let _ = writeln!(
