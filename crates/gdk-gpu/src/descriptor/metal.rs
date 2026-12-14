@@ -372,7 +372,10 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
     };
     if let Some(w) = &cached.owner {
         let t = w.upgrade()?;
-        if t.is_evicted() {
+        if t.is_evicted() || crate::metal::texture::live_view_needs_mip_promotion(&t) {
+            // A cached descriptor may retain an old physical mip range
+            // after finer title pages arrived. Rebuild through texture_of
+            // instead of returning the stale cached Metal view.
             return None;
         }
         t.touch(frame);
@@ -543,6 +546,9 @@ pub(crate) struct MetalHeap {
     tex_bits: Box<[AtomicU64]>,
     /// The frame of the last whole scan.
     scanned: AtomicU64,
+    /// Last source-memory wrap generation checked for active descriptors of
+    /// trimmed Metal textures. The mutex serializes scan + invalidation.
+    mip_epoch: Mutex<u64>,
     /// Slots made null by [`forget_uses`] waiting to be re-mirrored once new
     /// wraps arrive, and the wrap epoch when we last checked them.
     forgotten: Mutex<Vec<u32>>,
@@ -640,6 +646,7 @@ impl MetalHeap {
             slot_locks: (0..SLOT_LOCKS).map(|_| CachePadded::new(Mutex::new(HashMap::default()))).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
+            mip_epoch: Mutex::new(0),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
             memory: None,
@@ -921,10 +928,42 @@ impl MetalHeap {
         }
     }
 
-    /// Re-mirrors any slots forgotten by [`forget_uses`] once new wraps have
-    /// arrived since the last check.
+    /// A descriptor's words can remain unchanged while its source texture
+    /// grows from coarse-only mips to a newly mapped finer mip. Mark active
+    /// slots due for an ordinary descriptor refresh; that path recreates the
+    /// texture, queues any upload and preserves existing descriptor-publication
+    /// ordering. Never null a live slot or wait on a GPU fence here.
+    fn refresh_trimmed_mip_bindings(&self, epoch: u64) {
+        if self.sampler {
+            return;
+        }
+        let mut last = self.mip_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == epoch {
+            return;
+        }
+        let mut to_refresh = Vec::new();
+        for stripe in &self.slot_locks {
+            let bindings = stripe.lock().unwrap_or_else(|e| e.into_inner());
+            for (&index, tex) in bindings.iter() {
+                if crate::metal::texture::live_view_needs_mip_promotion(tex) {
+                    self.keys[index as usize].store(FORGOTTEN_KEY, Ordering::Release);
+                    to_refresh.push(index);
+                }
+            }
+        }
+        if !to_refresh.is_empty() {
+            let mut pending = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+            pending.extend(to_refresh);
+            self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
+        *last = epoch;
+    }
+
+    /// Re-mirrors any slots forgotten by [`forget_uses`] or newly needed
+    /// mip promotions after source-memory wraps change.
     pub(crate) fn sync_forgotten(&self, start: u64, step: u64) {
         let epoch = crate::metal::memory::wrap_epoch();
+        self.refresh_trimmed_mip_bindings(epoch);
         if self.forgotten_epoch.load(Ordering::Acquire) == epoch {
             return;
         }
