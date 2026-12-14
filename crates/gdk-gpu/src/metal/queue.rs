@@ -736,6 +736,10 @@ static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn upload_viewed() {
     let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Only this preparation thread invalidates cached subresource hashes.
+    // The submit worker records failures atomically and never waits for a
+    // texture/descriptor lock while a graphics queue may depend on it.
+    super::texture::recover_failed_submits();
     let frame = crate::frame::current();
     let full = {
         let mut s = state();
@@ -1104,6 +1108,12 @@ fn workers() {
                             }
                             Err(fail) => {
                                 log_submit_failure(&words, is_compute, false, fail);
+                                // Uploads can be coalesced into a render batch.
+                                // A rejected batch invalidates their already
+                                // prepared content hashes for the next drain.
+                                if !owed.staging.is_empty() {
+                                    super::texture::note_failed_submit();
+                                }
                                 None
                             }
                         };
@@ -1138,6 +1148,7 @@ fn workers() {
                                 }
                                 Err(fail) => {
                                     log_submit_failure(stream.sealed(), false, true, fail);
+                                    super::texture::note_failed_submit();
                                     c.last
                                 }
                             }
