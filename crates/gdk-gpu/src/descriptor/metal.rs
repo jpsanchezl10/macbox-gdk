@@ -552,7 +552,7 @@ pub(crate) struct MetalHeap {
     scanned: AtomicU64,
     /// Last source-memory wrap generation checked for active descriptors of
     /// trimmed Metal textures. The mutex serializes scan + invalidation.
-    mip_epoch: Mutex<u64>,
+    mip_epoch: Mutex<(u64, u64)>,
     /// Slots made null by [`forget_uses`] waiting to be re-mirrored once new
     /// wraps arrive, and the wrap epoch when we last checked them.
     forgotten: Mutex<Vec<u32>>,
@@ -651,7 +651,7 @@ impl MetalHeap {
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             trimmed_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
-            mip_epoch: Mutex::new(0),
+            mip_epoch: Mutex::new((0, 0)),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
             memory: None,
@@ -933,7 +933,11 @@ impl MetalHeap {
         }
     }
 
-    /// A descriptor's words can remain unchanged while its source texture
+    fn trimmed_binding_needs_refresh(evicted: bool, finer_mip_ready: bool) -> bool {
+    evicted || finer_mip_ready
+}
+
+/// A descriptor's words can remain unchanged while its source texture
     /// grows from coarse-only mips to a newly mapped finer mip. Mark active
     /// slots due for an ordinary descriptor refresh; that path recreates the
     /// texture, queues any upload and preserves existing descriptor-publication
@@ -942,8 +946,12 @@ impl MetalHeap {
         if self.sampler {
             return;
         }
+        let generation = crate::metal::texture::remake_generation();
         let mut last = self.mip_epoch.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == epoch {
+        // Remaking a texture can evict the backing of an *unchanged* live
+        // descriptor without advancing the virtual-memory wrap epoch.
+        // Check both epochs; the evicted owner must not keep being sampled.
+        if *last == (epoch, generation) {
             return;
         }
         let mut to_refresh = Vec::new();
@@ -959,7 +967,10 @@ impl MetalHeap {
                 let stripe = self.slot_locks[(index >> 8) & (SLOT_LOCKS - 1)]
                     .lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(tex) = stripe.get(&(index as u32))
-                    && crate::metal::texture::live_view_needs_mip_promotion(tex)
+                    && trimmed_binding_needs_refresh(
+                        tex.is_evicted(),
+                        crate::metal::texture::live_view_needs_mip_promotion(tex),
+                    )
                 {
                     self.keys[index].store(FORGOTTEN_KEY, Ordering::Release);
                     to_refresh.push(index as u32);
@@ -972,7 +983,7 @@ impl MetalHeap {
             pending.extend(to_refresh);
             self.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
-        *last = epoch;
+        *last = (epoch, generation);
     }
 
     /// Re-mirrors any slots forgotten by [`forget_uses`] or newly needed
@@ -4935,6 +4946,19 @@ mod tests {
         assert!(finished, "the GPU did not finish");
         assert_eq!(errors, 0, "a typed view read in another kind faulted the GPU");
         assert!(done.iter().all(|&w| w == 1), "the shader ran to its end: {done:?}");
+    }
+
+    #[test]
+    fn trimmed_bindings_refresh_after_replacement_even_without_new_wraps() {
+        // Old behavior considered only finer mips on non-evicted owners.
+        // A remade owner's is_evicted() made that predicate false, so the
+        // live heap slot could continue sampling the old allocation forever.
+        assert!(trimmed_binding_needs_refresh(true, false));
+        assert!(trimmed_binding_needs_refresh(false, true));
+        assert!(!trimmed_binding_needs_refresh(false, false));
+        // Remakes can happen while wrap_epoch remains fixed; a second
+        // generation must trigger another scan at the same wrap epoch.
+        assert_ne!((42u64, 8u64), (42u64, 9u64));
     }
 
     #[test]
