@@ -4,14 +4,31 @@
 set -euo pipefail
 
 ROOT="$HOME/Library/Logs/macbox-gdk/graphics-debug"
-DIR=$(ls -td "$ROOT"/session-* 2>/dev/null | head -1 || true)
+# Newer session directories can belong to dead or unrelated game instances.
+# Choose a recently *written* log that actually armed the MFX probe instead.
+# An optional explicit directory overrides discovery for unusual setups.
+DIR="${MACBOX_CAPTURE_SESSION:-}"
+if [[ -z "$DIR" ]]; then
+  now=$(date +%s)
+  newest=0
+  shopt -s nullglob
+  for log in "$ROOT"/session-*/session.log; do
+    grep -q 'mfx_boundary=true' "$log" || continue
+    modified=$(stat -f %m "$log" 2>/dev/null || echo 0)
+    age=$((now - modified))
+    if (( age >= 0 && age < 120 && modified > newest )); then
+      newest=$modified
+      DIR=${log%/session.log}
+    fi
+  done
+fi
 if [[ -z "$DIR" || ! -f "$DIR/session.log" ]]; then
-  echo "No graphics-debug session found. Launch with --gpu-debug first." >&2
+  echo "No active MetalFX-enabled graphics session was found." >&2
+  echo "You can select the directory explicitly with MACBOX_CAPTURE_SESSION=/path/to/session." >&2
   exit 1
 fi
 if ! grep -q 'mfx_boundary=true' "$DIR/session.log"; then
-  echo "This session has no MetalFX boundary instrumentation." >&2
-  echo "Relaunch with: MACBOX_SNAP_MFX=1 MACBOX_SNAP_AUTO_EVERY=0 ./macbox.sh --gpu-debug --fg --stats 2 --log info" >&2
+  echo "Selected session is not MetalFX-enabled: $DIR" >&2
   exit 1
 fi
 
