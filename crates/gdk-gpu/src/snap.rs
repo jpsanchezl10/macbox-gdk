@@ -236,6 +236,24 @@ pub(crate) fn is_traced_shadow(t: &MetalTexture) -> bool {
         )
 }
 
+/// Match either shader substrings or documented stage shorthand. Native stage
+/// labels are "compute:CS_..." and "pixel:PS_...", not literal "cs:"/"ps:".
+fn pipe_label_matches(label_lower: &str, token: &str) -> bool {
+    if label_lower.contains(token) {
+        return true;
+    }
+    let stage = match token {
+        "cs:" => "compute:",
+        "ps:" => "pixel:",
+        "vs:" => "vertex:",
+        "ms:" => "mesh:",
+        "as:" => "amplification:",
+        "gs:" => "geometry:",
+        _ => return false,
+    };
+    label_lower.contains(stage)
+}
+
 pub(crate) fn match_pipeline(pipeline: This) -> Option<(u64, String)> {
     let cfg = config()?;
     if cfg.pipes.is_empty() || pipeline.is_null() {
@@ -251,7 +269,7 @@ pub(crate) fn match_pipeline(pipeline: This) -> Option<(u64, String)> {
     if cfg.pipes.iter().any(|(_, is_hex)| !*is_hex) {
         let label = crate::pipeline::stage_label(pipeline);
         let lower = label.to_ascii_lowercase();
-        if cfg.pipes.iter().any(|(p, is_hex)| !*is_hex && lower.contains(p.as_str())) {
+        if cfg.pipes.iter().any(|(p, is_hex)| !*is_hex && pipe_label_matches(&lower, p.as_str())) {
             let h = stages.first().map_or(0, |&(_, h)| h);
             return Some((h, label));
         }
@@ -729,7 +747,14 @@ pub(crate) fn enqueue_metal_tex_download(
     };
     {
         let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
-        if g.metal_tex.len() >= MAX_INLINE_TEX_TOTAL {
+        // Broad shader filters may consume the per-frame readback budget
+        // before the upscale dispatch. Reserve 6 slots for MFX I/O.
+        let limit = if config().is_some_and(|cfg| cfg.mfx_boundary) && !tag.starts_with("mfx-") {
+            MAX_INLINE_TEX_TOTAL.saturating_sub(6)
+        } else {
+            MAX_INLINE_TEX_TOTAL
+        };
+        if g.metal_tex.len() >= limit {
             return false;
         }
         if is_rt0 {
@@ -2499,6 +2524,16 @@ fn has_stage_prefix(s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documented_pipeline_stage_filters_match_real_stage_labels() {
+        assert!(pipe_label_matches("compute:cs_terrain", "cs:"));
+        assert!(pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "ps:"));
+        assert!(pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "ms:"));
+        assert!(pipe_label_matches("vertex:vs_blit+pixel:ps_blit", "vs:"));
+        assert!(pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "ps_deferred"));
+        assert!(!pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "cs:"));
+    }
 
     #[test]
     fn mfx_boundary_decodes_packed_hdr_without_changing_raw_storage() {
