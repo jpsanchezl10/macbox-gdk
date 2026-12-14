@@ -1802,6 +1802,9 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 if t.uploading.swap(true, Ordering::Acquire) {
                     if mip_needed {
                         t.needs_mip_upload.store(true, Ordering::Release);
+                        // Another pass still owns the upload. Keep the retry
+                        // visible to the next scan after that pass releases it.
+                        RETRY_FAILED.store(true, Ordering::Release);
                     }
                     continue;
                 }
@@ -1814,6 +1817,9 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 if t.uploading.swap(true, Ordering::Acquire) {
                     if mip_needed {
                         t.needs_mip_upload.store(true, Ordering::Release);
+                        // Another pass still owns the upload. Keep the retry
+                        // visible to the next scan after that pass releases it.
+                        RETRY_FAILED.store(true, Ordering::Release);
                     }
                     continue;
                 }
@@ -4282,6 +4288,7 @@ impl MetalTexture {
         if self.uploading.swap(true, Ordering::Acquire) {
             if mip_needed {
                 self.needs_mip_upload.store(true, Ordering::Release);
+                RETRY_FAILED.store(true, Ordering::Release);
             }
             if is_tracked {
                 let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
