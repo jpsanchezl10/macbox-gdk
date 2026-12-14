@@ -28,6 +28,29 @@ check those mips even when its previous write-watch bit is clean. New
 descriptor bindings also enqueue outstanding mip retries. Concurrent
 preparation retains the retry signal rather than clearing it prematurely.
 
+The cache-retirement path also now locks the texture shard and secondary
+address index together, and retires previously GPU-written targets when the
+last title resource is released even if an old descriptor still holds them.
+The descriptor retains the original Metal handle until it is replaced, while
+a newly created resource at the reused address receives a new texture
+incarnation. The final render-target eviction check now rechecks live slots.
+
+A live heap's descriptor slots are reconsidered when the console memory-wrap
+epoch changes and a trimmed texture now has finer mapped mips. This uses the
+existing mip-promotion, descriptor-mirroring and upload-ordering paths rather
+than redirecting existing descriptors to a possibly stale coarse view.
+
+Uncompressed pixel-format views with different bytes per texel are no longer
+attempted as in-place Metal views. Such resources instead use the existing
+separate backing-texture path with the appropriate layout.
+
+A bridge-rejected upload submission now raises a recovery request, handled
+on the next upload-preparation pass (not under GPU submit-worker locks).
+Previously bound and newly bound CPU-fed textures have cached subresource
+hashes invalidated and receive retries; temporarily unbound textures retain
+that requirement until rebound. A failed submission may still produce an
+incorrect in-flight frame; no runtime replay guarantee is claimed.
+
 These changes address **verified source-code correctness gaps**. They are not
 proof that any particular graphical artifact is resolved; only scene
 reproduction and GPU evidence on the target Mac can establish that.
@@ -69,6 +92,60 @@ reproduction and GPU evidence on the target Mac can establish that.
    Gather normal-run frame times separately from snapshot sessions because
    readbacks deliberately stall the GPU.
 
+## Diagnosing the remaining rendering symptoms
+
+Every Native Metal snapshot's `summary.txt` now includes the following
+metadata-only fields in its header:
+
+- `texture_lifecycle`: untracked rebinds, failed upload batches and
+  subresources, rejected submissions, and finer-mip remakes.
+- `live_mip_descriptor_refreshes`: descriptor slots invalidated when
+  previously unavailable finer mips become mapped.
+- `texture_cache`: cached/active/zero/untried textures and subresource
+  coverage statistics from the existing Metal texture telemetry.
+
+These are cumulative counters from process startup, **not** a proof that
+the corresponding defect occurred in the captured pass. Compare snapshots
+by frame number and use the log to isolate temporal transitions.
+
+### Texture and descriptor hypothesis
+
+When a wrong-colored material later becomes correct, compare the first bad
+and first correct snapshots. Look for initially missing/zero subresources,
+failed uploads, untracked-rebind refreshes, finer-mip remakes, changed
+descriptor residency and whether the incorrect texel values already appear
+in an intermediate G-buffer. If none of these transitions occur, investigate
+detiling/format views and shader sampling before changing memory tracking.
+
+### Vegetation geometry and LOD hypothesis
+
+Compare identical camera positions before and after the pop. Check whether
+the foliage draw/mesh work is absent, explicitly culled, or present but
+samples an incorrect/zero alpha texture. Record the mesh/vertex and pixel
+pipeline metadata, depth output, any indirection counts, and distance. Do
+not change culling sign, winding, LOD thresholds, or depth clipping globally
+without a synthetic reproduction showing the disagreement.
+
+### Particle alpha and billboard hypothesis
+
+A translucent square may result from wrong alpha texels, sampling,
+shader discard, or blending. Correlate the particle's source alpha
+texture/subresource, G-buffer or transparent-pass output, coverage and
+blend state. If alpha is correct entering the pixel shader, inspect
+translation/discard behavior; if the alpha channel was already wrong in
+the uploaded texture, investigate the format/detile path first. Do not
+globally discard low-alpha fragments or force alpha blending as a symptom
+workaround.
+
+### Lighting and render-pass hypothesis
+
+For a static camera and static light, compare shadow/depth and lighting
+intermediate targets across adjacent frames. Distinguish missing shadows,
+unstable resource identities, barriers, and actual shader output changes
+from presentation/interpolation. Consider a barrier only after identifying
+the specific producer-to-consumer dependency; do not enable blanket GPU
+synchronization or CPU waits.
+
 ## Comparison matrix
 
 | Scenario | Required visible behavior | Record for both revisions |
@@ -92,6 +169,14 @@ Treat texture correctness, LOD/culling, particles/alpha and lighting as
   read; missing/unmapped data must not be presented as successfully uploaded.
 - A texture with untracked memory is queued for validation once on transition
   from zero to one live descriptor, not redundantly for every additional slot.
+- A newly mapped finer mip invalidates live and cached descriptor views even
+  when their title-side descriptor words did not change.
+- Retiring a target with an old live descriptor preserves its old Metal handle
+  without allowing a new resource incarnation to retrieve it by address.
+- A staged upload or rejected GPU submission does not permanently mark
+  unsent contents valid; retries are retained across temporary unbinding.
+- Uncompressed views with unequal per-texel storage sizes are rejected before
+  they reach Metal's texture-view allocation.
 - Follow-mip promotion, texture replacement, queue deduplication, dirty-page
   retries and upload-before-descriptor ordering must continue to pass existing
   Metal tests.
