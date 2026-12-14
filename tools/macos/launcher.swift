@@ -130,8 +130,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
     private var hasMod: Bool {
         guard !settings.gamePath.isEmpty else { return false }
         let exe = URL(fileURLWithPath: settings.gamePath)
+        let gameDir = exe.deletingLastPathComponent()
         return FileManager.default.fileExists(
-            atPath: exe.deletingLastPathComponent().appendingPathComponent("shvi/shvi_core.dll").path
+            atPath: gameDir.appendingPathComponent("shvi/shvi_core.dll").path
+        ) && FileManager.default.fileExists(
+            atPath: gameDir.appendingPathComponent("shvi/plugins/trainer.asi").path
         )
     }
 
