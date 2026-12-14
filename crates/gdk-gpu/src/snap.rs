@@ -35,6 +35,8 @@ use crate::metal::{Handle, Stream, format};
 use crate::object::This;
 
 const MAX_INLINE_TEX_TOTAL: usize = 160;
+const DEFAULT_INLINE_TEX: u64 = 48;
+const DEFAULT_INLINE_MIB: u64 = 192;
 const MAX_INLINE_TEX_PER_KEY: usize = 4;
 const MAX_RT0_PER_PIPE: usize = 2;
 const MAX_SHADOW_MAPS: usize = 32;
@@ -65,6 +67,10 @@ struct SnapConfig {
     trace: u8,
     mfx_boundary: bool,
     screen_only: bool,
+    call_start: usize,
+    call_end: usize,
+    max_inline_tex: usize,
+    max_inline_bytes: usize,
     auto_every: u64,
     auto_after: u64,
     auto_max: u64,
@@ -126,6 +132,10 @@ fn config() -> Option<&'static SnapConfig> {
         }
         let mfx_boundary = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_MFX").ok().as_deref());
         let screen_only = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_SCREEN_ONLY").ok().as_deref());
+        let call_start = bounded_env_u64("MACBOX_SNAP_CALL_START", 0, 1_000_000) as usize;
+        let call_end = bounded_env_u64("MACBOX_SNAP_CALL_END", 1_000_000, 1_000_000) as usize;
+        let max_inline_tex = bounded_env_u64("MACBOX_SNAP_MAX_TEX", DEFAULT_INLINE_TEX, MAX_INLINE_TEX_TOTAL as u64) as usize;
+        let max_inline_bytes = (bounded_env_u64("MACBOX_SNAP_MAX_MIB", DEFAULT_INLINE_MIB, 1024) as usize) << 20;
         let auto_every = bounded_env_u64("MACBOX_SNAP_AUTO_EVERY", 0, 1_000_000);
         let auto_after = bounded_env_u64("MACBOX_SNAP_AUTO_AFTER", 90, 1_000_000);
         let auto_max = bounded_env_u64("MACBOX_SNAP_AUTO_MAX", 48, 120);
@@ -138,12 +148,16 @@ fn config() -> Option<&'static SnapConfig> {
             trace,
             mfx_boundary,
             screen_only,
+            call_start,
+            call_end,
+            max_inline_tex,
+            max_inline_bytes,
             auto_every,
             auto_after,
             auto_max,
             "MACBOX_SNAP enabled (manual go trigger or bounded automatic capture)"
         );
-        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, screen_only, auto_every, auto_after, auto_max })
+        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, screen_only, call_start, call_end, max_inline_tex, max_inline_bytes, auto_every, auto_after, auto_max })
     })
     .as_ref()
 }
@@ -490,6 +504,11 @@ struct MetalTexSnap {
     buf_handle: Handle,
     buf_cpu: SendPtr,
     total_bytes: usize,
+    source_handle: Handle,
+    source_resource_id: u64,
+    source_usage: u64,
+    source_base_mip: u32,
+    global_remake_generation: u64,
 }
 
 struct MetalBufRef {
@@ -561,6 +580,10 @@ struct SnapState {
     rf_downloads: usize,
     mfx_claimed: bool,
     mfx_notes: Vec<String>,
+    mfx_missing: usize,
+    metal_reserved_slots: usize,
+    metal_reserved_bytes: usize,
+    metal_skips: std::collections::BTreeMap<&'static str, usize>,
 }
 
 pub(crate) fn trace_shadow(line: String) {
@@ -683,6 +706,7 @@ pub(crate) fn claim_mfx_upscale(desc: &crate::external::TemporalUpscale) -> Opti
 /// Avoid interpreting an unsupported format or failed allocation as a clean input.
 pub(crate) fn note_mfx_resource(tag: &str, tex: &MetalTexture, captured: bool) {
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if g.mfx_claimed && !captured { g.mfx_missing += 1; }
     if g.mfx_claimed && g.mfx_notes.len() < 12 {
         g.mfx_notes.push(format!(
             "{tag} h={:#x} {}x{}x{} metal_format={} console_format={} enqueued={captured}",
@@ -733,6 +757,19 @@ pub(crate) fn note_metal_shadow_dsv(tex: Arc<MetalTexture>, pipe_hash: u64, pipe
 /// `stream` and registers it in `STATE`. Returns `true` if a download was
 /// recorded (caller should keep `tex` alive in `current.keep`).
 #[allow(clippy::too_many_arguments)]
+fn capture_call_selected(ord: usize, start: usize, end: usize) -> bool {
+    ord >= start && ord <= end
+}
+
+fn record_metal_capture_skip(reason: &'static str) -> bool {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    *g.metal_skips.entry(reason).or_default() += 1;
+    false
+}
+
+/// Ordered pass readbacks are explicitly scoped and reserved atomically.
+/// An earlier wide shader filter cannot silently consume 160 slots.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_metal_tex_download(
     stream: &mut Stream,
     tex: &Arc<MetalTexture>,
@@ -743,49 +780,23 @@ pub(crate) fn enqueue_metal_tex_download(
     is_rt0: bool,
 ) -> bool {
     let mfx_role = tag.starts_with("mfx-");
-    // Skip small and 3D UAVs that exhausted the previous 160-slot snapshot
-    // before later lighting passes. Preserve all MFX input/output roles.
-    if config().is_some_and(|c| c.screen_only) && !mfx_role
+    let Some(cfg) = config() else { return false; };
+    // The GPU boundary is captured independently of the filtered shader pass range.
+    if !mfx_role && !capture_call_selected(ord, cfg.call_start, cfg.call_end) {
+        return false;
+    }
+    if cfg.screen_only && !mfx_role
         && (tex.kind != crate::metal::texture::kind::TWO
             || tex.depth_or_layers != 1
             || tex.width < 640 || tex.height < 360)
     {
-        return false;
+        return record_metal_capture_skip("screen_filter");
     }
     let Some((pix_fmt, bpp)) = capture_pixfmt(tex.format, tex.console_format, mfx_role) else {
-        return false;
+        return record_metal_capture_skip("unsupported_format");
     };
     if tex.samples > 1 || tex.width == 0 || tex.height == 0 {
-        return false;
-    }
-    let Some(m) = crate::metal::metal() else {
-        return false;
-    };
-    {
-        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
-        // Broad shader filters may consume the per-frame readback budget
-        // before the upscale dispatch. Reserve 6 slots for MFX I/O.
-        let limit = if config().is_some_and(|cfg| cfg.mfx_boundary) && !tag.starts_with("mfx-") {
-            MAX_INLINE_TEX_TOTAL.saturating_sub(6)
-        } else {
-            MAX_INLINE_TEX_TOTAL
-        };
-        if g.metal_tex.len() >= limit {
-            return false;
-        }
-        if is_rt0 {
-            let c = g.rt0_pipe_counts.entry(pipe_hash).or_insert(0);
-            if *c >= MAX_RT0_PER_PIPE {
-                return false;
-            }
-            *c += 1;
-        } else {
-            let c = g.tex_key_counts.entry((pipe_hash, tex.handle)).or_insert(0);
-            if *c >= MAX_INLINE_TEX_PER_KEY {
-                return false;
-            }
-            *c += 1;
-        }
+        return record_metal_capture_skip("unsupported_dimensions_or_msaa");
     }
     let is_3d = tex.kind == crate::metal::texture::kind::THREE;
     let slices = tex.depth_or_layers.clamp(1, MAX_SLICES);
@@ -793,60 +804,83 @@ pub(crate) fn enqueue_metal_tex_download(
     let slice_bytes = pitch.saturating_mul(u64::from(tex.height));
     let total = slice_bytes.saturating_mul(u64::from(slices));
     let Ok(total_usize) = usize::try_from(total) else {
-        return false;
+        return record_metal_capture_skip("size_overflow");
     };
     if total_usize == 0 || total_usize > (128 << 20) {
-        return false;
+        return record_metal_capture_skip("texture_too_large");
+    }
+    let Some(m) = crate::metal::metal() else {
+        return record_metal_capture_skip("metal_unavailable");
+    };
+    {
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        let limit = if cfg.mfx_boundary && !mfx_role {
+            cfg.max_inline_tex.saturating_sub(6)
+        } else {
+            cfg.max_inline_tex
+        };
+        if g.metal_reserved_slots >= limit
+            || g.metal_reserved_bytes.saturating_add(total_usize) > cfg.max_inline_bytes
+        {
+            *g.metal_skips.entry("readback_budget").or_default() += 1;
+            return false;
+        }
+        if is_rt0 {
+            let c = g.rt0_pipe_counts.entry(pipe_hash).or_insert(0);
+            if *c >= MAX_RT0_PER_PIPE {
+                *g.metal_skips.entry("per_pipe_limit").or_default() += 1;
+                return false;
+            }
+            *c += 1;
+        } else {
+            let c = g.tex_key_counts.entry((pipe_hash, tex.handle)).or_insert(0);
+            if *c >= MAX_INLINE_TEX_PER_KEY {
+                *g.metal_skips.entry("per_texture_limit").or_default() += 1;
+                return false;
+            }
+            *c += 1;
+        }
+        g.metal_reserved_slots += 1;
+        g.metal_reserved_bytes += total_usize;
     }
     let alloc = total_usize.next_multiple_of(65536);
     let Some(buf) = m.new_buffer(alloc) else {
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        g.metal_reserved_slots = g.metal_reserved_slots.saturating_sub(1);
+        g.metal_reserved_bytes = g.metal_reserved_bytes.saturating_sub(total_usize);
+        if is_rt0 {
+            if let Some(c) = g.rt0_pipe_counts.get_mut(&pipe_hash) { *c = c.saturating_sub(1); }
+        } else if let Some(c) = g.tex_key_counts.get_mut(&(pipe_hash, tex.handle)) {
+            *c = c.saturating_sub(1);
+        }
+        *g.metal_skips.entry("allocation_failed").or_default() += 1;
         return false;
     };
     stream.barrier_scoped(Stream::BARRIER_SCOPE_TEX_ONLY_BIT);
     for sl in 0..slices {
         let off = u64::from(sl) * slice_bytes;
         if is_3d {
-            stream.download(
-                tex.handle,
-                0,
-                0,
-                [0, 0, sl],
-                [tex.width, tex.height, 1],
-                buf.handle,
-                off,
-                pitch,
-                slice_bytes,
-            );
+            stream.download(tex.handle, 0, 0, [0, 0, sl],
+                [tex.width, tex.height, 1], buf.handle, off, pitch, slice_bytes);
         } else {
-            stream.download(
-                tex.handle,
-                0,
-                sl,
-                [0, 0, 0],
-                [tex.width, tex.height, 1],
-                buf.handle,
-                off,
-                pitch,
-                slice_bytes,
-            );
+            stream.download(tex.handle, 0, sl, [0, 0, 0],
+                [tex.width, tex.height, 1], buf.handle, off, pitch, slice_bytes);
         }
     }
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     g.metal_tex.push(MetalTexSnap {
-        ord,
-        pipe_hash,
-        pipe_label: pipe_label.to_owned(),
-        tag,
-        w: tex.width,
-        h: tex.height,
-        slices,
-        pix_fmt,
-        console_fmt: tex.console_format,
-        pitch: pitch as usize,
+        ord, pipe_hash, pipe_label: pipe_label.to_owned(), tag,
+        w: tex.width, h: tex.height, slices, pix_fmt,
+        console_fmt: tex.console_format, pitch: pitch as usize,
         slice_bytes: slice_bytes as usize,
-        buf_handle: buf.handle,
-        buf_cpu: SendPtr(buf.cpu as *mut u8),
+        buf_handle: buf.handle, buf_cpu: SendPtr(buf.cpu as *mut u8),
         total_bytes: total_usize,
+        source_handle: tex.handle,
+        source_resource_id: tex.resource_id,
+        source_usage: tex.usage,
+        source_base_mip: tex.base_mip,
+        // The epoch is global; resource_id is the actual physical identity.
+        global_remake_generation: crate::metal::texture::remake_generation(),
     });
     true
 }
@@ -959,6 +993,12 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         crate::descriptor::metal::mip_slot_refreshes()
     );
     let _ = writeln!(summary, "texture_cache {}", crate::metal::texture::debug_stats());
+    let _ = writeln!(summary, "capture_window={}..={} reserved_slots={} reserved_bytes={} max_slots={} max_mib={}",
+        cfg.call_start, cfg.call_end, taken.metal_reserved_slots, taken.metal_reserved_bytes,
+        cfg.max_inline_tex, cfg.max_inline_bytes >> 20);
+    for (reason, count) in &taken.metal_skips {
+        let _ = writeln!(summary, "capture_skipped reason={reason} count={count}");
+    }
     let _ = writeln!(summary, "capture_policy mfx_boundary={} screen_only={} mfx_dispatch_seen={} mfx_wait_presents={} mfx_wait_limit={}",
         cfg.mfx_boundary, cfg.screen_only, taken.mfx_claimed,
         MFX_WAIT_PRESENTS.load(Ordering::Relaxed), MAX_MFX_WAIT_PRESENTS);
@@ -987,6 +1027,8 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     }
 
     // 1. Download present texture + all recorded shadow maps on one sync stream.
+    let mut late_readback_complete = true;
+    let mut capture_errors = 0usize;
     let mut late_downloads: Vec<(String, u32, u32, u32, PixFmt, usize, usize, Handle, *mut u8, bool)> = Vec::new();
     if let Some(m) = crate::metal::metal() {
         let mut s = Stream::default();
@@ -1053,8 +1095,12 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
             add_dl(name, &sh.tex, false);
         }
         if !late_downloads.is_empty() {
-            if let Ok(ser) = m.submit(&mut s) {
-                let _ = m.wait(ser, Duration::from_secs(10));
+            late_readback_complete = match m.submit(&mut s) {
+                Ok(serial) => m.wait(serial, Duration::from_secs(10)) >= serial,
+                Err(_) => false,
+            };
+            if !late_readback_complete {
+                let _ = writeln!(summary, "late_readback=INCOMPLETE (submission or GPU wait failed)");
             }
         }
     }
@@ -1080,10 +1126,14 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     let m_opt = crate::metal::metal();
     for (name, w, h, slices, pix_fmt, pitch, slice_bytes, buf_h, cpu, is_present) in late_downloads {
         let total = slice_bytes * slices as usize;
-        // SAFETY: GPU download completed; `cpu` spans at least `total` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(cpu.cast_const(), total) };
-        let desc = save_texture_slices(&out_dir, &name, w, h, slices, pix_fmt, pitch, slice_bytes, bytes, is_present);
-        let _ = writeln!(summary, "tex {name}: {desc}");
+        if late_readback_complete {
+            // SAFETY: successful submit and serial wait; cpu spans total bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(cpu.cast_const(), total) };
+            let desc = save_texture_slices(&out_dir, &name, w, h, slices, pix_fmt, pitch, slice_bytes, bytes, is_present);
+            let _ = writeln!(summary, "tex {name}: {desc}");
+        } else {
+            let _ = writeln!(summary, "tex {name}: READBACK_INCOMPLETE");
+        }
         if let Some(m) = m_opt {
             m.release(buf_h);
         }
@@ -1091,6 +1141,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
 
     // 3. Write inline post-pass textures.
     let _ = writeln!(summary, "\n=== INLINE PASS TEXTURES ===");
+    let captured_inline = taken.metal_tex.len();
     for t in taken.metal_tex {
         let name = format!(
             "pass-{:02}-{:016x}-{}-{}x{}x{}-f{}",
@@ -1105,14 +1156,17 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         // SAFETY: GPU finished frame; `buf_cpu` spans `total_bytes`.
         let bytes = unsafe { std::slice::from_raw_parts(t.buf_cpu.0.cast_const(), t.total_bytes) };
         let desc = save_texture_slices(&out_dir, &name, t.w, t.h, t.slices, t.pix_fmt, t.pitch, t.slice_bytes, bytes, false);
-        let _ = writeln!(summary, "tex {name} ({}): {desc}", t.pipe_label);
+        let _ = writeln!(summary,
+            "tex {name} ({}) h={:#x} resource_id={:#x} usage={:#x} base_mip={} remake_epoch={} barrier=texture_scope pass_ord={}: {desc}",
+            t.pipe_label, t.source_handle, t.source_resource_id, t.source_usage,
+            t.source_base_mip, t.global_remake_generation, t.ord);
         // PNG display conversion loses HDR, signed motion and depth values.
         // Save the original padded readback bytes only for explicitly opted-in MFX captures.
         if t.tag.starts_with("mfx-") && t.total_bytes <= MAX_MFX_RAW_BYTES {
             let raw_name = format!("{name}.raw");
             match std::fs::write(out_dir.join(&raw_name), bytes) {
                 Ok(()) => { let _ = writeln!(summary, "  raw={raw_name} row_pitch={} slice_bytes={}", t.pitch, t.slice_bytes); }
-                Err(err) => { let _ = writeln!(summary, "  raw_write_failed={err}"); }
+                Err(err) => { capture_errors += 1; let _ = writeln!(summary, "  raw_write_failed={err}"); }
             }
         }
         defer_metal_free(frame.saturating_add(8), t.buf_handle);
@@ -1152,8 +1206,21 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         }
     }
 
-    let _ = std::fs::write(out_dir.join("summary.txt"), &summary);
-    let _ = std::fs::write(cfg.dir.join("done"), format!("{}\n", out_dir.display()));
+    let skipped: usize = taken.metal_skips.values().sum();
+    let capture_complete = (!taken.calls.is_empty() || taken.mfx_claimed)
+        && captured_inline > 0 && skipped == 0 && taken.mfx_missing == 0
+        && (!cfg.mfx_boundary || taken.mfx_claimed)
+        && late_readback_complete && capture_errors == 0;
+    let _ = writeln!(summary, "capture_status={} skipped={} missing_mfx={} write_errors={} late_gpu_complete={}",
+        if capture_complete { "complete" } else { "partial" },
+        skipped, taken.mfx_missing, capture_errors, late_readback_complete);
+    if let Err(e) = std::fs::write(out_dir.join("summary.txt"), &summary) {
+        tracing::warn!(error = %e, "MACBOX_SNAP: summary write failed; cannot signal completion");
+        return;
+    }
+    if let Err(e) = std::fs::write(cfg.dir.join("done"), format!("{}\n", out_dir.display())) {
+        tracing::warn!(error = %e, "MACBOX_SNAP: completion signal write failed");
+    }
     tracing::info!(
         snap = taken.seq,
         frame,
@@ -2572,6 +2639,21 @@ mod tests {
         assert!(pipe_label_matches("vertex:vs_blit+pixel:ps_blit", "vs:"));
         assert!(pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "ps_deferred"));
         assert!(!pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "cs:"));
+    }
+
+    #[test]
+    fn late_pass_capture_window_is_inclusive() {
+        assert!(!capture_call_selected(15, 100, 180));
+        assert!(capture_call_selected(100, 100, 180));
+        assert!(capture_call_selected(180, 100, 180));
+        assert!(!capture_call_selected(181, 100, 180));
+        assert!(!capture_call_selected(200, 300, 100));
+    }
+
+    #[test]
+    fn mfx_slot_reservation_is_saturating() {
+        assert_eq!(48usize.saturating_sub(6), 42);
+        assert_eq!(0usize.saturating_sub(6), 0);
     }
 
     #[test]
