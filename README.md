@@ -23,15 +23,72 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 `./setup.sh` automatically installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` and `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
 
+### Native pre-launch game menu
+
+On macOS, running `./macbox.sh` opens the **MacBox GDK Launch Configuration** window
+before starting any game. It is a native AppKit/WebKit launcher with a dark,
+cinematic menu, not a terminal questionnaire. It does **not** replace or reuse
+the game window: after choosing **Start Game**, the launcher closes and the
+Wine/Metal game opens its own window. Sharing one native window across that
+handoff would require a separate change to the runtime presentation system.
+
+The menu loads the most recent title (or choose an executable), detects the
+Mac's memory, and uses the existing shell presets (`low-ram`, `balanced`,
+`high`, `quality`, `bench`). Settings persist in
+`~/Library/Application Support/MacBox GDK/launcher-settings.json`; only
+explicit overrides are passed to the existing launch script, keeping current
+GPU and memory preset defaults authoritative. Selecting a different preset
+clears custom overrides. ScriptHook VI/Chiev VI is **off by default** and
+requires `<title>/shvi/shvi_core.dll`; it remains experimental and intended
+for offline story mode.
+
+- **Keyboard:** Up/Down chooses an item, Left/Right changes its value, Enter
+  selects, Escape returns to Quick Start, PageUp/PageDown changes category.
+- **Controller:** D-pad or left stick navigates, **A** selects, **B** returns,
+  left/right shoulder buttons change category. Mouse clicks also work.
+- **Launch:** `./macbox.sh` or `./macbox.sh menu [title.exe]`. The launcher
+  is compiled locally using Xcode Command Line Tools on first launch; no
+  third-party UI package is required.
+- **Direct CLI:** `./macbox.sh run --preset balanced game.exe` or
+  `./macbox.sh --preset balanced game.exe` bypasses the menu. Set
+  `MACBOX_MENU=0` for the old no-argument behavior.
+- **Mod via CLI:** `./macbox.sh run --mod-menu game.exe` (disable via
+  `--no-mod-menu` or `MACBOX_SHVI=0`).
+
+The native launcher shows settings prior to game launch; it does not overlay a
+menu on top of a running game. The Chiev VI **in-game** F4 overlay is a separate
+feature and its compatibility with Wine input and native Metal has not been
+verified.
+
+**Game process ownership and quitting:** The launcher hides its configuration
+window while the game runs, but **stays alive until the Wine runner exits**.
+It does not detach a child process and return a Terminal prompt while that
+child keeps printing logs. Closing the game window sends the normal MacBox
+title-shutdown sequence. If the title asks to launch another copy of itself
+using `XLaunchNewGame`, the launcher suppresses that relaunch by default so
+Quit does not reopen the game. The Quick Start toggle **Automatic game
+relaunch** permits such restarts explicitly when a title requires them.
+To reproduce previous CLI behavior, use `--title-relaunch`; to disable
+title-requested restarts in direct CLI mode, use `--no-title-relaunch`
+or `MACBOX_TITLE_RELAUNCH=0`. All modes have a safety limit of two
+automatically chained title relaunches per session to stop runaway loops.
+If an old already-running Wine session is stuck, the source changes only
+apply **after it has been stopped and launched again**.
+
+---
+
 ### 2. Run a title (one command — auto-tuned for your Mac)
 
-`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `--preset high` sits between `balanced` and `quality`: Series S with frame generation, full textures and a 1600x900 window), enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
+The launcher detects your Mac's RAM and suggests the existing presets (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `high` sits between balanced and quality). The native menu is the default when running `./macbox.sh` without arguments. CLI launches remain available and preserve MacBox’s native Apple Metal defaults and cache behavior:
 
 ```bash
-# Easiest: opens a macOS file picker (and remembers your last title next time!)
+# Open the GTA-inspired prelaunch settings menu (remembers your game and flags)
 ./macbox.sh
 
-# Or pass the executable directly (auto-selects the best preset for your Mac)
+# Show the menu for a specific executable
+./macbox.sh menu /path/to/your/title/executable.exe
+
+# Or bypass the menu and pass the executable directly
 ./macbox.sh /path/to/your/title/executable.exe
 
 # Optional: override preset or individual flags
@@ -51,6 +108,42 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 > (Add `MACBOX_KEYS='30:Enter:0.6'` if the title waits on a title screen.)
 >
 > **Tip — First launch / after updates:** On your first launch (or after a shader-compiler update), wait for shader translation and Metal binary-archive compilation to finish, then **restart the title once**. The restart loads all warm shaders and binary-archive shards up front for noticeably smoother frame pacing and fewer micro-stutters.
+
+---
+
+## Optional ScriptHook VI / Chiev VI (experimental; offline story mode only)
+
+MacBox can opt in to ScriptHook VI's `victory_on_title_mapped` hosted-start ABI.
+This is disabled by default; it is **not** a general-purpose DLL injector, and
+does not change the GPU backend or guarantee that a mod's D3D12/Win32 overlay works.
+
+1. Close the game. Extract the Chiev VI release ZIP on your Mac. Do **not**
+   run its Windows `Chiev-VI-Setup.exe` or `.cmd` installer.
+2. Copy the release's entire `shvi` directory beside the title executable,
+   preserving `shvi/shvi_core.dll`, `shvi/plugins/trainer.asi`,
+   `shvi/natives/`, and `shvi/lang/`. You do **not** need a larp folder.
+3. From the MacBox GDK repository, launch the title with the opt-in switch:
+
+   ```bash
+   MACBOX_SHVI=1 ./macbox.sh "/absolute/path/to/game_scarlett_master.exe"
+   ```
+
+4. In the MacBox terminal output, look for `MacBox ScriptHook VI: hosted
+   startup accepted`. Check `<game>/shvi/shvi.log` for the mod's own
+   startup result. After loading an **offline story-mode** save, try **F4**
+   (or **Fn+F4** on some Mac keyboards).
+
+The loader uses the original game executable's absolute path and image address,
+and keeps the DLL loaded until the process exits. When the DLL is absent,
+cannot be loaded, does not export the hosted-start function, or declines
+startup, MacBox reports the problem and proceeds with the unmodded title.
+Set `MACBOX_SHVI=0` or omit it to disable loading on the next launch.
+
+**Known limitation:** This code only supplies the hosted-start hook. The
+trainer's Windows keyboard hooks and D3D12 overlay are **not yet verified**
+against the Wine/macOS + native Metal presentation path; successful DLL
+initialization does not by itself prove the F4 menu will display or function.
+The mod is third-party executable code; only load releases you trust.
 
 ---
 

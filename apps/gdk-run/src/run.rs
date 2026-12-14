@@ -349,6 +349,9 @@ pub fn run(
     if let Some(line) = gdk_gpu::profile::start(titled) {
         println!("profile        {line}");
     }
+    // Optional ScriptHook VI hosted startup. The title is mapped and imports are
+    // bound, but its first instruction has not run yet.
+    load_shvi_core(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let joined = main.join();
@@ -356,6 +359,124 @@ pub fn run(
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(code)
+}
+
+/// Explicitly opt in to the ScriptHook VI hosted-start ABI used by Chiev VI.
+///
+/// The core stays in <title>/shvi, not in a MacBox-wide mods directory. This
+/// path is deliberately fixed and disabled by default: untrusted DLLs must
+/// never be discovered and executed just because a game folder contains them.
+/// Failure to load a mod must not prevent the title from starting.
+#[cfg(windows)]
+fn load_shvi_core(base: usize, size: u64, exe: &Path) {
+    if !matches!(std::env::var("MACBOX_SHVI").as_deref(), Ok("1")) {
+        return;
+    }
+
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct TitleInfo {
+        struct_size: u32,
+        version: u32,
+        image_base: *mut core::ffi::c_void,
+        image_size: u64,
+        exe_path: *const u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+        fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
+    }
+
+    let core = exe.parent().unwrap_or(Path::new(".")).join("shvi/shvi_core.dll");
+    if !core.is_file() {
+        eprintln!("MacBox ScriptHook VI: {} is missing; starting title without mods", core.display());
+        return;
+    }
+
+    // Wine receives Windows paths here. Canonical paths avoid depending on the
+    // runner's working directory when the core locates <title>/shvi.
+    let core = match core.canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("MacBox ScriptHook VI: cannot resolve core DLL path: {error}");
+            return;
+        }
+    };
+    let exe_path = match exe.canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("MacBox ScriptHook VI: cannot resolve title path: {error}");
+            return;
+        }
+    };
+    let wide = |path: &std::ffi::OsStr| -> Vec<u16> {
+        path.encode_wide().chain(Some(0)).collect()
+    };
+
+    // The Chiev VI DLL also supports an autonomous larp mods-folder watcher.
+    // Disable that watcher so only this explicit, once-per-launch hosted call
+    // can start it. Windows environment APIs are used in the Wine host process.
+    let no_mods_start: Vec<u16> = "SHVI_NO_MODS_START\0".encode_utf16().collect();
+    let enabled: Vec<u16> = "1\0".encode_utf16().collect();
+    // SAFETY: two NUL-terminated UTF-16 strings.
+    if unsafe { SetEnvironmentVariableW(no_mods_start.as_ptr(), enabled.as_ptr()) } == 0 {
+        eprintln!(
+            "MacBox ScriptHook VI: cannot disable the standalone DLL watcher: {}; skipping mod",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+
+    let core_w = wide(core.as_os_str());
+    // SAFETY: absolute, NUL-terminated Windows path. Deliberately retain the
+    // DLL until process exit: the core installs callbacks and background work.
+    let module = unsafe { LoadLibraryW(core_w.as_ptr()) };
+    if module.is_null() {
+        eprintln!(
+            "MacBox ScriptHook VI: failed to load {}: {}; starting title without mods",
+            core.display(),
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+
+    // ScriptHook VI's documented VIctory-compatible hosted-start ABI.
+    // SAFETY: the module remains loaded and the exported name is terminated.
+    let export = unsafe {
+        GetProcAddress(module, b"victory_on_title_mapped\0".as_ptr())
+    };
+    if export.is_null() {
+        eprintln!(
+            "MacBox ScriptHook VI: {} has no victory_on_title_mapped export; starting title",
+            core.display()
+        );
+        return;
+    }
+
+    let exe_w = wide(exe_path.as_os_str());
+    let info = TitleInfo {
+        struct_size: std::mem::size_of::<TitleInfo>() as u32,
+        version: 1,
+        image_base: base as *mut core::ffi::c_void,
+        image_size: size,
+        exe_path: exe_w.as_ptr(),
+    };
+    // SAFETY: ScriptHook VI ABI v1 accepts a TitleInfo pointer and copies the
+    // executable path during this synchronous call.
+    let start: unsafe extern "C" fn(*const TitleInfo) -> i32 =
+        unsafe { std::mem::transmute(export) };
+    let code = unsafe { start(&info) };
+    if code == 0 {
+        println!("MacBox ScriptHook VI: hosted startup accepted ({})", core.display());
+    } else {
+        eprintln!(
+            "MacBox ScriptHook VI: hosted startup refused with code {code}; title will still run"
+        );
+    }
 }
 
 #[cfg(windows)]

@@ -748,9 +748,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A user close (close button, Alt+F4, window or taskbar menu) must
+    // close the title rather than letting its own window procedure reinterpret
+    // WM_CLOSE as a request to restart. Both Win32 close paths are possible
+    // depending on whether a host window or stand-in receives the action.
+    if message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+    {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -844,10 +848,35 @@ fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) 
 /// Set in the environment of a relaunched `macbox`: an inherited handle
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "MACBOX_RELAUNCHED_FROM";
+const TITLE_RELAUNCH_COUNT: &str = "MACBOX_TITLE_RELAUNCH_COUNT";
+const DEFAULT_MAX_TITLE_RELAUNCHES: u32 = 2;
 
 /// Starts `macbox` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    // The native launcher explicitly disables this for user-controlled game
+    // sessions. Launching a second Wine runner after the player chooses Quit
+    // must not look like the game ignoring the close request.
+    if std::env::var("MACBOX_TITLE_RELAUNCH").as_deref() == Ok("0") {
+        tracing::info!("title-requested relaunch suppressed by MACBOX_TITLE_RELAUNCH=0");
+        return;
+    }
+
+    // A console title can accidentally request a restart at every launch.
+    // Carry a bounded count across child processes to prevent an infinite
+    // process chain (including when running directly via the CLI).
+    let count = std::env::var(TITLE_RELAUNCH_COUNT)
+        .ok()
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(0);
+    if count >= DEFAULT_MAX_TITLE_RELAUNCHES {
+        tracing::warn!(
+            count,
+            "title-requested relaunch suppressed: restart limit reached"
+        );
+        return;
+    }
+
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -865,6 +894,7 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
+        command.env(TITLE_RELAUNCH_COUNT, (count + 1).to_string());
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }
