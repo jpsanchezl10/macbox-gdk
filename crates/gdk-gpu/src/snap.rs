@@ -983,7 +983,9 @@ pub(crate) fn claim_scene_color_first_pass_load(
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     if g.scene_roi_first_pass_seen { return false; }
     g.scene_roi_first_pass_seen = true;
-    g.scene_roi_pre_required = load == 0;
+    // START > 0 explicitly opts to skip initial eligible samples; count
+    // the pre-pass against that window without declaring it missing.
+    g.scene_roi_pre_required = load == 0 && config().is_some_and(|cfg| cfg.scene_roi_start == 0);
     g.scene_roi_candidate_notes.push(format!(
         "first_seen_scene_color_pass physical_id={:#x} attachment_load={} attachment_store={} prepass_valid={}",
         tex.resource_id, load, store, load == 0,
