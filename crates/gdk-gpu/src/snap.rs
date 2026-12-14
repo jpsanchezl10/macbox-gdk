@@ -67,6 +67,7 @@ struct SnapConfig {
     trace: u8,
     mfx_boundary: bool,
     screen_only: bool,
+    census_only: bool,
     call_start: usize,
     call_end: usize,
     max_inline_tex: usize,
@@ -132,6 +133,7 @@ fn config() -> Option<&'static SnapConfig> {
         }
         let mfx_boundary = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_MFX").ok().as_deref());
         let screen_only = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_SCREEN_ONLY").ok().as_deref());
+        let census_only = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_CENSUS_ONLY").ok().as_deref());
         let call_start = bounded_env_u64("MACBOX_SNAP_CALL_START", 0, 1_000_000) as usize;
         let call_end = bounded_env_u64("MACBOX_SNAP_CALL_END", 1_000_000, 1_000_000) as usize;
         let max_inline_tex = bounded_env_u64("MACBOX_SNAP_MAX_TEX", DEFAULT_INLINE_TEX, MAX_INLINE_TEX_TOTAL as u64) as usize;
@@ -148,6 +150,7 @@ fn config() -> Option<&'static SnapConfig> {
             trace,
             mfx_boundary,
             screen_only,
+            census_only,
             call_start,
             call_end,
             max_inline_tex,
@@ -157,7 +160,7 @@ fn config() -> Option<&'static SnapConfig> {
             auto_max,
             "MACBOX_SNAP enabled (manual go trigger or bounded automatic capture)"
         );
-        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, screen_only, call_start, call_end, max_inline_tex, max_inline_bytes, auto_every, auto_after, auto_max })
+        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, screen_only, census_only, call_start, call_end, max_inline_tex, max_inline_bytes, auto_every, auto_after, auto_max })
     })
     .as_ref()
 }
@@ -226,6 +229,10 @@ pub(crate) fn capturing() -> bool {
 
 pub(crate) fn recording_or_pending() -> bool {
     matches!(PHASE.load(Ordering::Acquire), 2 | 3)
+}
+
+pub(crate) fn census_only() -> bool {
+    config().is_some_and(|c| c.census_only)
 }
 
 pub(crate) fn capture_shadows() -> bool {
@@ -761,6 +768,23 @@ fn capture_call_selected(ord: usize, start: usize, end: usize) -> bool {
     ord >= start && ord <= end
 }
 
+/// Avoid splitting an active render pass for an out-of-range or exhausted
+/// diagnostic readback. Its matched call still appears in the census.
+pub(crate) fn allow_metal_readback_pass(ord: usize) -> bool {
+    let Some(cfg) = config() else { return false; };
+    if cfg.census_only || !capture_call_selected(ord, cfg.call_start, cfg.call_end) {
+        return false;
+    }
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    let slots = if cfg.mfx_boundary { cfg.max_inline_tex.saturating_sub(6) } else { cfg.max_inline_tex };
+    let bytes = cfg.max_inline_bytes.saturating_sub(if cfg.mfx_boundary { 64 << 20 } else { 0 });
+    if g.metal_reserved_slots >= slots || g.metal_reserved_bytes >= bytes {
+        *g.metal_skips.entry("readback_budget").or_default() += 1;
+        return false;
+    }
+    true
+}
+
 fn record_metal_capture_skip(reason: &'static str) -> bool {
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     *g.metal_skips.entry(reason).or_default() += 1;
@@ -782,7 +806,7 @@ pub(crate) fn enqueue_metal_tex_download(
     let mfx_role = tag.starts_with("mfx-");
     let Some(cfg) = config() else { return false; };
     // The GPU boundary is captured independently of the filtered shader pass range.
-    if !mfx_role && !capture_call_selected(ord, cfg.call_start, cfg.call_end) {
+    if !mfx_role && (cfg.census_only || !capture_call_selected(ord, cfg.call_start, cfg.call_end)) {
         return false;
     }
     if cfg.screen_only && !mfx_role
@@ -819,8 +843,13 @@ pub(crate) fn enqueue_metal_tex_download(
         } else {
             cfg.max_inline_tex
         };
+        let bytes_limit = if cfg.mfx_boundary && !mfx_role {
+            cfg.max_inline_bytes.saturating_sub(64 << 20)
+        } else {
+            cfg.max_inline_bytes
+        };
         if g.metal_reserved_slots >= limit
-            || g.metal_reserved_bytes.saturating_add(total_usize) > cfg.max_inline_bytes
+            || g.metal_reserved_bytes.saturating_add(total_usize) > bytes_limit
         {
             *g.metal_skips.entry("readback_budget").or_default() += 1;
             return false;
@@ -993,6 +1022,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         crate::descriptor::metal::mip_slot_refreshes()
     );
     let _ = writeln!(summary, "texture_cache {}", crate::metal::texture::debug_stats());
+    let _ = writeln!(summary, "capture_mode={}", if cfg.census_only { "census_only" } else { "readback" });
     let _ = writeln!(summary, "capture_window={}..={} reserved_slots={} reserved_bytes={} max_slots={} max_mib={}",
         cfg.call_start, cfg.call_end, taken.metal_reserved_slots, taken.metal_reserved_bytes,
         cfg.max_inline_tex, cfg.max_inline_bytes >> 20);
@@ -1207,7 +1237,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     }
 
     let skipped: usize = taken.metal_skips.values().sum();
-    let capture_complete = (!taken.calls.is_empty() || taken.mfx_claimed)
+    let capture_complete = !cfg.census_only && (!taken.calls.is_empty() || taken.mfx_claimed)
         && captured_inline > 0 && skipped == 0 && taken.mfx_missing == 0
         && (!cfg.mfx_boundary || taken.mfx_claimed)
         && late_readback_complete && capture_errors == 0;

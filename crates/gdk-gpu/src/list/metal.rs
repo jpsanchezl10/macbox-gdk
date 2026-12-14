@@ -3508,6 +3508,14 @@ impl Recording {
         let Some((pipe_hash, pipe_label)) = crate::snap::match_pipeline(self.pipeline as This) else {
             return;
         };
+        // In census mode, record the pass order without scanning descriptor
+        // tables or injecting GPU readback barriers into normal rendering.
+        if crate::snap::census_only() {
+            crate::snap::note_metal_call_and_bufs(
+                pipe_hash, &pipe_label, kind_tag, work, &[], p.capture_render.as_deref().copied(),
+            );
+            return;
+        }
         let roots_i = usize::from(p.compute);
         if crate::snap::trace_used_on()
             && crate::snap::claim_used_pipe_log(pipe_hash)
@@ -3618,6 +3626,9 @@ impl Recording {
         let ord = crate::snap::note_metal_call_and_bufs(
             pipe_hash, &pipe_label, kind_tag, work, &bufs, p.capture_render.as_deref().copied(),
         );
+        if !crate::snap::allow_metal_readback_pass(ord) {
+            return;
+        }
         let rt0 = if !p.compute {
             self.colors
                 .first()
