@@ -417,6 +417,7 @@ struct CallEntry {
     pipe_label: String,
     kind_tag: &'static str,
     work: u64,
+    render: Option<crate::pipeline::metal::CaptureRenderState>,
 }
 
 struct MetalTexSnap {
@@ -726,6 +727,7 @@ pub(crate) fn note_metal_call_and_bufs(
     kind_tag: &'static str,
     work: u64,
     bufs: &[(u32, u64, u64)],
+    render: Option<crate::pipeline::metal::CaptureRenderState>,
 ) -> usize {
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     let ord = g.next_ord;
@@ -736,6 +738,7 @@ pub(crate) fn note_metal_call_and_bufs(
         pipe_label: pipe_label.to_owned(),
         kind_tag,
         work,
+        render,
     });
     for &(slot, va, len) in bufs {
         if len == 0 || len > MAX_BUF_BYTES {
@@ -822,6 +825,15 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
             "#{:03} {:016x} ({}) kind={} work={}",
             c.ord, c.pipe_hash, c.pipe_label, c.kind_tag, c.work
         );
+        if let Some(render) = c.render {
+            let _ = writeln!(
+                summary,
+                "  render samples={} alpha_to_coverage={} depth_compare={} depth_write={} stencil={} cull={} winding={} depth_clip={} topology={} blend={:x?}",
+                render.samples, render.alpha_to_coverage, render.depth_compare,
+                render.depth_write, render.stencil, render.cull, render.winding,
+                render.clip, render.topology, render.blend,
+            );
+        }
     }
 
     // 1. Download present texture + all recorded shadow maps on one sync stream.
@@ -1066,6 +1078,7 @@ pub(crate) fn record_d3d12_pass(
             pipe_label: pipe_label.clone(),
             kind_tag,
             work,
+            render: None,
         });
         o
     };
