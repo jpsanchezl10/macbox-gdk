@@ -1718,6 +1718,22 @@ pub(crate) fn remake_generation() -> u64 {
     REMAKE_GENERATION.load(Ordering::Acquire)
 }
 
+/// Opt-in metadata ledger, capped to 128 recent physical texture remakes.
+/// A resource identity transition alone is not evidence that contents
+/// should be preserved: placed-resource aliasing can invalidate old data.
+const MAX_REMAKE_EVENTS: usize = 128;
+static REMAKE_EVENTS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+fn append_remake_event(events: &mut VecDeque<String>, event: String, capacity: usize) {
+    if capacity == 0 { return; }
+    while events.len() >= capacity { events.pop_front(); }
+    events.push_back(event);
+}
+
+pub(crate) fn snapshot_remake_events() -> Vec<String> {
+    REMAKE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+}
+
 /// Cheap counters sampled by the opt-in GPU snapshot writer. No raw title
 /// pointers, pixels or captured memory are stored here.
 pub(crate) fn correctness_status() -> String {
@@ -2676,7 +2692,20 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
         // rebuild from the canonical texture cache before subsequent draws.
         // Do not traverse descriptor heaps while holding the texture shard:
         // heap sync acquires its own stripe lock before texture_of.
-        REMAKE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        let remake_generation = REMAKE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        if crate::snap::enabled() {
+            let event = format!(
+                "frame={} epoch={} mem={memory:#x} old_h={:#x} old_id={:#x} new_h={:#x} new_id={:#x} old_gpu_written={} old_target={} new_target={} old_usage={:#x} new_usage={:#x} needs_usage_upgrade={} old_base_mip={} new_base_mip={} old_fmt={} new_fmt={} console_fmt={} flags={} old_samples={} new_samples={}",
+                crate::frame::current(), remake_generation,
+                old.handle, old.resource_id, t.handle, t.resource_id,
+                old.gpu_written.load(Ordering::Acquire), old.target, t.target,
+                old.usage, t.usage, needed & !old.usage != 0,
+                old.base_mip, t.base_mip,
+                old.format, t.format, desc.format, desc.flags, old.samples, t.samples
+            );
+            let mut events = REMAKE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+            append_remake_event(&mut events, event, MAX_REMAKE_EVENTS);
+        }
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
         if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
             tracing::warn!(
@@ -6107,6 +6136,15 @@ mod tests {
         let unaligned_rel = [(0usize, 13usize, 13 + page)];
         assert_eq!(hash_sub_and_pages(&buf, &unaligned_rel, &mut out), hash_bytes(&buf));
         assert_eq!(out, [(0, hash_bytes(&buf[13..13 + page]))]);
+    }
+
+    #[test]
+    fn remake_event_ledger_is_bounded_and_keeps_latest_order() {
+        let mut q = VecDeque::new();
+        append_remake_event(&mut q, "before".to_owned(), 0);
+        assert!(q.is_empty());
+        for i in 0..5 { append_remake_event(&mut q, i.to_string(), 3); }
+        assert_eq!(q.into_iter().collect::<Vec<_>>(), ["2", "3", "4"]);
     }
 
     #[test]

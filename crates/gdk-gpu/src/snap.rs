@@ -1034,6 +1034,9 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         crate::descriptor::metal::mip_slot_refreshes()
     );
     let _ = writeln!(summary, "texture_cache {}", crate::metal::texture::debug_stats());
+    let remake_events = crate::metal::texture::snapshot_remake_events();
+    let _ = writeln!(summary, "=== RECENT TEXTURE PHYSICAL REMAKES ({} events, latest 128; may precede this capture) ===", remake_events.len());
+    for event in &remake_events { let _ = writeln!(summary, "remake {event}"); }
     let _ = writeln!(summary, "capture_mode={}", if cfg.census_only { "census_only" } else { "readback" });
     let _ = writeln!(summary, "capture_window={}..={} reserved_slots={} reserved_bytes={} max_slots={} max_mib={}",
         cfg.call_start, cfg.call_end, taken.metal_reserved_slots, taken.metal_reserved_bytes,
