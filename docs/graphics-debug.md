@@ -204,6 +204,26 @@ cd ~/macbox-gdk
 bash tools/macos/capture-upscale.sh
 ```
 
+**Session discovery:** `macbox.sh --gpu-debug` now writes a
+`capture.meta` file *before* launching Wine, including whether
+`MACBOX_SNAP_MFX=1` was requested. The helper reads this launch-time
+metadata rather than requiring the optional `mfx_boundary=true` runtime
+log line. It still recognizes the old log marker and can attempt a live
+pre-fix session whose metadata/log marker is missing (with an explicit
+warning). In a separate Terminal you can inspect sessions without triggering
+a capture:
+
+```sh
+bash tools/macos/capture-upscale.sh --list
+bash tools/macos/capture-upscale.sh --probe
+```
+
+If you supplied `MACBOX_GPU_DEBUG_DIR` to place the session outside the
+normal graphics-debug directory, use
+`MACBOX_CAPTURE_SESSION=/absolute/path/to/that/session` with the helper.
+New sessions report whether MFX was requested from the launch flags; a
+requested capture does not guarantee an actual MFX dispatch occurs.
+
 The helper selects a live MFX-armed session by **log modification time**
 rather than blindly choosing the newest session directory; use
 `MACBOX_CAPTURE_SESSION=/exact/path/to/session` only if auto-selection
