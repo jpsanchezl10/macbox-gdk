@@ -21,7 +21,14 @@ zero-filled source (sentinel `3`). A texture previously uploaded from memory
 without a working write watch is also rechecked when its live descriptor count
 rises from zero to one, before its new binding can be consumed.
 
-These changes address a **verified source-code detection gap**. They are not
+A second source-level correction marks staged-upload and detile failures
+as retryable work. Failed or unattempted subresources lose their cached
+content-validity hash, and an upload failure makes the next full texture scan
+check those mips even when its previous write-watch bit is clean. New
+descriptor bindings also enqueue outstanding mip retries. Concurrent
+preparation retains the retry signal rather than clearing it prematurely.
+
+These changes address **verified source-code correctness gaps**. They are not
 proof that any particular graphical artifact is resolved; only scene
 reproduction and GPU evidence on the target Mac can establish that.
 
