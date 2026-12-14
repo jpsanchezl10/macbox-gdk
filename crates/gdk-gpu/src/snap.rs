@@ -253,6 +253,14 @@ fn auto_capture_due(frame: u64, next: u64, captured: u64, every: u64, max: u64) 
     every > 0 && max > 0 && next > 0 && captured < max && frame >= next
 }
 
+/// Once a trigger has cleared the previous snapshot and reset its metadata,
+/// enter warmup so on_metal_present can advance 1 -> 2 -> 3 -> idle.
+/// Without this transition, both manual and automatic requests are logged but
+/// never produce a snapshot.
+fn enter_capture_warmup(phase: &AtomicU8) {
+    phase.store(1, Ordering::Release);
+}
+
 /// Polls the manual trigger and the optional frame-based automatic schedule.
 /// Automatic captures are bounded and never queue overlapping snapshots.
 pub(crate) fn poll_trigger(frame: u64) {
@@ -286,6 +294,7 @@ pub(crate) fn poll_trigger(frame: u64) {
     clear_state(frame);
     EMPTY_CAP_FRAMES.store(0, Ordering::Relaxed);
     AUTO_TRIGGER_CURRENT.store(!manual, Ordering::Relaxed);
+    enter_capture_warmup(&PHASE);
     if cfg.auto_every > 0 {
         AUTO_NEXT_FRAME.store(frame.saturating_add(cfg.auto_every), Ordering::Relaxed);
     }
@@ -2395,6 +2404,17 @@ fn has_stage_prefix(s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triggering_capture_enters_warmup_so_present_can_advance() {
+        // Use an isolated atomic instead of the process-global PHASE: other
+        // snapshot tests and recording hooks may execute concurrently.
+        let phase = AtomicU8::new(0);
+        enter_capture_warmup(&phase);
+        assert_eq!(phase.load(Ordering::Acquire), 1);
+        // Phase 1 is the warmup state handled by on_metal_present;
+        // Phase 0 would silently skip the snapshot forever.
+    }
 
     #[test]
     fn automatic_capture_schedule_respects_start_delay_interval_and_maximum() {
