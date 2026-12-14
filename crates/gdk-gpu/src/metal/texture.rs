@@ -1313,6 +1313,7 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
         && t.tried.load(Ordering::Acquire)
         && t.tracked_state.load(Ordering::Acquire) == 2;
     if recheck_untracked {
+        UNTRACKED_REBINDS.fetch_add(1, Ordering::Relaxed);
         t.checked.store(u64::MAX, Ordering::Release);
         enqueue_untried(t);
     }
@@ -1640,6 +1641,23 @@ static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
 /// unreliable. Force the next full frame scan to look at pending retries
 /// even when cached write-watch bits still report clean.
 static RETRY_FAILED: AtomicBool = AtomicBool::new(false);
+/// Bounded, monotonic, metadata-only graphics correctness diagnostics.
+static UNTRACKED_REBINDS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_RETRY_BATCHES: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_RETRY_SUBS: AtomicU64 = AtomicU64::new(0);
+static MIP_RECREATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Cheap counters sampled by the opt-in GPU snapshot writer. No raw title
+/// pointers, pixels or captured memory are stored here.
+pub(crate) fn correctness_status() -> String {
+    format!(
+        "untracked_rebinds={} failed_upload_batches={} failed_subresources={} finer_mip_remakes={}",
+        UNTRACKED_REBINDS.load(Ordering::Relaxed),
+        UPLOAD_RETRY_BATCHES.load(Ordering::Relaxed),
+        UPLOAD_RETRY_SUBS.load(Ordering::Relaxed),
+        MIP_RECREATIONS.load(Ordering::Relaxed),
+    )
+}
 
 static UP_SCAN_NS: AtomicU64 = AtomicU64::new(0);
 static UP_DETACH_NS: AtomicU64 = AtomicU64::new(0);
@@ -2573,6 +2591,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
     // Targets count too, as in `evict_unused`'s recount and the evictions.
     TOTAL_TEX_BYTES.fetch_add(t.est_bytes, Ordering::Relaxed);
     if let Some(old) = inserted_new {
+        if t.base_mip < old.base_mip {
+            MIP_RECREATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         TOTAL_TEX_BYTES
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(old.est_bytes))
@@ -5134,6 +5155,8 @@ impl MetalTexture {
             // been consumed and the source bytes may remain unchanged, so a
             // subsequent pass must retry even without another title write.
             if invalidate_failed_uploads(&mut st.hashes, &planned_subs, &failed_subs, aborted) {
+                UPLOAD_RETRY_BATCHES.fetch_add(1, Ordering::Relaxed);
+                UPLOAD_RETRY_SUBS.fetch_add(if aborted { planned_subs.len() as u64 } else { failed_subs.len() as u64 }, Ordering::Relaxed);
                 self.needs_mip_upload.store(true, Ordering::Release);
                 self.checked.store(u64::MAX, Ordering::Release);
                 RETRY_FAILED.store(true, Ordering::Release);
