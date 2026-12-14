@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MacBox GDK — Launch Configuration</title>
+<style>
+:root{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;--ink:#e8e6de;--muted:#a9a89e;--gold:#eab766;--stroke:rgba(243,234,208,.15);--bg:#101515;--panel:rgba(18,23,23,.86)}
+*{box-sizing:border-box}html,body{height:100%;margin:0;overflow:hidden;background:#0b1111;color:var(--ink);-webkit-user-select:none;user-select:none}
+body:before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 73% 8%,rgba(233,150,67,.29),transparent 46%),linear-gradient(132deg,#0d1519 0%,#172522 51%,#131211 100%);pointer-events:none}
+.skyline{pointer-events:none;position:absolute;inset:0;overflow:hidden;opacity:.33}
+.skyline:before{content:"";position:absolute;left:34%;right:-8%;bottom:2%;height:65%;background:linear-gradient(to top,rgba(0,0,0,.8),transparent 83%),repeating-linear-gradient(90deg,transparent 0 37px,rgba(225,167,95,.17) 38px 40px,transparent 42px 66px);clip-path:polygon(0 55%,7% 55%,7% 43%,15% 43%,15% 18%,21% 18%,21% 46%,27% 46%,27% 26%,36% 26%,36% 60%,42% 60%,42% 9%,50% 9%,50% 41%,59% 41%,59% 22%,66% 22%,66% 54%,74% 54%,74% 34%,82% 34%,82% 51%,90% 51%,90% 27%,97% 27%,97% 100%,0 100%)}
+.skyline:after{content:"";position:absolute;left:-20%;right:-20%;bottom:-14%;height:55%;background:linear-gradient(0deg,#060b0b,rgba(5,12,12,.85) 25%,transparent);transform:skewY(-6deg)}
+.shell{position:relative;display:grid;grid-template-columns:236px 1fr;height:100%;width:100%;z-index:1}
+.side{border-right:1px solid var(--stroke);background:rgba(9,16,17,.72);backdrop-filter:blur(22px);padding:31px 17px 18px;display:flex;flex-direction:column}
+.brand{font-size:22px;font-weight:900;letter-spacing:-1.1px;margin:3px 13px 3px}.brand span{color:var(--gold)}
+.brand-sub{font-size:10px;letter-spacing:3px;color:#afb6b0;margin:0 13px 42px}
+.section-caption{font-size:10px;letter-spacing:2px;font-weight:800;color:#8a9b93;margin:0 13px 12px}
+.navbutton{display:flex;align-items:center;gap:12px;width:100%;padding:14px 12px;margin:3px 0;border-radius:5px;border-left:3px solid transparent;color:#adb8b2;cursor:pointer;font-size:12px;text-transform:uppercase;letter-spacing:1.1px;font-weight:800;outline:none;transition:background .15s,color .15s}
+.navbutton .symbol{font-size:16px;width:25px;text-align:center;font-weight:400;opacity:.8}
+.navbutton.active{color:#fff1d6;background:linear-gradient(90deg,rgba(224,163,74,.23),rgba(224,163,74,.02));border-left-color:var(--gold)}
+.navbutton.focused:not(.active),.navbutton:hover{background:rgba(235,225,201,.1);color:white}
+.sidefoot{margin-top:auto;border-top:1px solid var(--stroke);padding:22px 13px 4px;color:#a3aaa4;font-size:11px;line-height:1.9}
+.sidefoot b{display:block;font-size:11px;color:var(--gold);letter-spacing:1px}
+.stage{min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.topbar{height:78px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:0 38px;border-bottom:1px solid var(--stroke);background:rgba(13,19,18,.34)}
+.kicker{color:#98aaa2;letter-spacing:2.5px;font-size:10px;font-weight:800}
+.pill{font-size:10px;font-weight:700;letter-spacing:1.1px;color:#e5e1d0;border:1px solid var(--stroke);background:rgba(255,255,255,.035);padding:10px 14px;border-radius:25px}
+.pill:before{content:"";display:inline-block;width:6px;height:6px;background:#8fae89;border-radius:50%;margin-right:9px}
+.content{overflow-y:auto;flex:1;padding:33px 38px 20px;scrollbar-color:#435049 transparent;scrollbar-width:thin}
+.headline{font-size:39px;font-weight:900;letter-spacing:-1.4px;line-height:1.05;margin:0 0 8px;text-shadow:0 2px 20px #0007}
+.intro{color:#b7bab2;font-size:13px;margin:0 0 27px;line-height:1.5;max-width:690px}
+.hero{position:relative;overflow:hidden;border:1px solid rgba(238,188,115,.35);border-radius:9px;min-height:155px;display:flex;flex-direction:column;justify-content:center;padding:25px 28px;margin-bottom:23px;background:linear-gradient(106deg,rgba(22,35,30,.95) 0%,rgba(30,37,33,.78) 55%,rgba(140,89,48,.36) 100%)}
+.hero:before{content:"";position:absolute;right:-25px;top:-90px;border:1px solid rgba(236,180,100,.18);width:330px;height:330px;transform:rotate(45deg);box-shadow:0 0 0 60px rgba(218,171,108,.035),0 0 0 120px rgba(218,171,108,.025)}
+.hero > *{position:relative}.eyebrow{color:var(--gold);text-transform:uppercase;letter-spacing:2px;font-size:10px;font-weight:800}
+.hero h2{font-size:23px;letter-spacing:-.5px;margin:10px 0 7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:90%}
+.hero .path{font-size:11px;color:#aebcb4;max-width:80%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hero .status{font-size:11px;margin-top:13px;color:#a8cbaa}
+.hero .status.warning{color:#e9bc89}
+.actionline{display:flex;gap:12px;align-items:stretch;margin-bottom:25px}
+.button{font:800 12px/1 -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;letter-spacing:1.6px;text-transform:uppercase;border:1px solid var(--stroke);border-radius:5px;padding:18px 19px;background:rgba(255,255,255,.06);color:var(--ink);cursor:pointer;outline:none;transition:transform .13s,background .15s}
+.button.primary{min-width:215px;background:var(--gold);color:#1d201c;border-color:#ffdc9c;box-shadow:0 7px 30px rgba(231,164,64,.19)}
+.button:hover,.button.focused{border-color:var(--gold);background:#735b37;color:white}
+.button.primary:hover,.button.primary.focused{background:#ffe0a2;color:#161a16;transform:translateY(-1px)}
+.button.secondary{min-width:155px}
+.group-title{display:flex;align-items:center;justify-content:space-between;color:#f0e5cc;margin:23px 0 11px;font-size:11px;font-weight:800;letter-spacing:2px;text-transform:uppercase}
+.group-title small{color:#84948b;font-size:10px;letter-spacing:.8px}
+.options{border:1px solid var(--stroke);border-radius:8px;background:rgba(10,17,16,.55);overflow:hidden}
+.option{min-height:67px;border-bottom:1px solid rgba(234,231,219,.09);padding:13px 17px;display:flex;justify-content:space-between;gap:22px;align-items:center;cursor:pointer;outline:none;transition:background .12s}
+.option:last-child{border-bottom:0}.option:hover,.option.focused{background:rgba(232,179,95,.11)}
+.option.focused{box-shadow:inset 3px 0 var(--gold)}
+.option .name{font-size:13px;font-weight:750;color:#f2f0e8}
+.option .info{font-size:11px;margin-top:4px;color:#8faaa0;line-height:1.3}
+.option .right{display:flex;align-items:center;gap:10px;white-space:nowrap;min-width:175px;justify-content:flex-end}
+.option .value{font-size:12px;font-weight:850;color:#f3c889;letter-spacing:.3px}
+.option .arrow{color:#74867e;font-size:13px}.option .modified{font-size:9px;color:#98b99b;border:1px solid #435d4d;border-radius:3px;padding:3px 4px}
+.footer{height:53px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:0 38px;border-top:1px solid var(--stroke);background:rgba(9,15,15,.76);font-size:10px;color:#81918a;letter-spacing:.55px}
+.footer b{color:#dfbe82;font-weight:750}.toast{position:absolute;bottom:66px;right:28px;max-width:450px;z-index:5;background:#2a312c;border:1px solid #bd9b5a;border-radius:5px;padding:13px 17px;color:white;font-size:12px;display:none;box-shadow:0 12px 40px #0008}
+@media(max-width:820px){.shell{grid-template-columns:174px 1fr}.side{padding-left:9px;padding-right:9px}.topbar{padding:0 20px}.content{padding:24px 20px}.footer{padding:0 20px}.headline{font-size:32px}.option .right{min-width:105px}}
+</style>
+</head>
+<body>
+<div class="skyline"></div>
+<div class="shell">
+  <aside class="side">
+    <div class="brand">MACBOX <span>GDK</span></div>
+    <div class="brand-sub">THE GAME LAUNCHER</div>
+    <div class="section-caption">CONFIGURE</div>
+    <div id="navigation"></div>
+    <div class="sidefoot"><b>CONTROLS</b>↑ ↓  Navigate &nbsp; · &nbsp; ← →  Change<br>↵  Select &nbsp; · &nbsp; Esc  Back<br>Controller: D-pad / A / B</div>
+  </aside>
+  <section class="stage">
+    <div class="topbar"><div class="kicker">SESSION SETTINGS / <span id="sectionName">QUICK START</span></div><div class="pill" id="hardware">APPLE SILICON</div></div>
+    <div class="content" id="content"></div>
+    <div class="footer"><span>SETTINGS SAVED AUTOMATICALLY  ·  OFFLINE STORY MODE ONLY FOR MODS</span><span><b>▲ ▼</b> NAVIGATE &nbsp;&nbsp; <b>◀ ▶</b> CHANGE &nbsp;&nbsp; <b>A / ENTER</b> SELECT</span></div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(function(){
+'use strict';
+var categories=[
+{id:'quick',name:'Quick Start',symbol:'▶',title:'READY TO PLAY',desc:'Choose a performance profile, enable optional mods, then start your game.'},
+{id:'display',name:'Display',symbol:'▣',title:'DISPLAY & GRAPHICS',desc:'Tune the presentation surface, image quality, render scale and texture detail.'},
+{id:'performance',name:'Performance',symbol:'◈',title:'PERFORMANCE',desc:'Adjust GPU scheduling, shader translation, texture streaming and memory behavior.'},
+{id:'controls',name:'Controls',symbol:'✥',title:'CONTROLS & AUDIO',desc:'Input, controller mapping, mouse behavior and audio.'},
+{id:'diagnostics',name:'Diagnostics',symbol:'⌁',title:'DIAGNOSTICS',desc:'Frame-time logging, capture and troubleshooting controls.'},
+{id:'advanced',name:'Advanced Paths',symbol:'⚙',title:'ADVANCED PATHS',desc:'Optional runtime data and cache locations. Leave blank to use standard locations.'}
+];
+var presets={
+'low-ram':{console:'series-s',window:'1280x720',fg:'0',texDim:'128',paired:'0',retina:'0',rtCompress:'0',renderScale:'0.75',stats:'0',log:'warn'},
+balanced:{console:'series-s',window:'1280x720',fg:'1',texDim:'256',paired:'1',retina:'0',rtCompress:'0',renderScale:'0.75',stats:'0',log:'warn'},
+high:{console:'series-s',window:'1600x900',fg:'1',texDim:'0',paired:'1',retina:'0',rtCompress:'0',renderScale:'Auto',stats:'0',log:'warn'},
+quality:{console:'series-x',window:'1920x1080',fg:'1',texDim:'0',paired:'1',retina:'0',rtCompress:'0',renderScale:'1.0',stats:'0',log:'warn'},
+bench:{console:'series-s',window:'1280x720',fg:'0',texDim:'256',paired:'0',retina:'0',rtCompress:'0',renderScale:'Auto',stats:'2',log:'info'}
+};
+var onOff=[['0','Disabled'],['1','Enabled']];
+var defs=[
+{key:'preset',cat:'quick',name:'Performance preset',desc:'Auto-tuned system profiles; changing one clears custom overrides.',options:[['low-ram','Low RAM'],['balanced','Balanced'],['high','High'],['quality','Quality'],['bench','Benchmark']]},
+{key:'shvi',cat:'quick',name:'Chiev-VI mod menu',desc:'Experimental ScriptHook VI loader. Offline Story Mode only.',options:onOff,default:'0'},
+{key:'fg',cat:'quick',name:'Frame generation',desc:'MetalFX interpolated frames (may increase latency).',options:onOff,default:'0'},
+{key:'fullscreen',cat:'quick',name:'Borderless fullscreen',desc:'Fill the active display when the game begins.',options:onOff,default:'0'},
+{key:'hud',cat:'quick',name:'Performance HUD',desc:'In-game FPS, CPU and memory overlay.',options:onOff,default:'1'},
+{key:'gpu',cat:'display',name:'Graphics backend',desc:'Native Metal is recommended on Apple Silicon.',options:[['metal','Native Metal'],['d3d12','D3D12 / D3DMetal']],default:'metal'},
+{key:'console',cat:'display',name:'Console profile',desc:'Emulate Xbox Series S or Series X capabilities.',options:[['series-s','Series S'],['series-x','Series X']]},
+{key:'window',cat:'display',name:'Window resolution',desc:'Maximum output size, unless fullscreen is enabled.',options:[['1280x720','1280 × 720'],['1600x900','1600 × 900'],['1920x1080','1920 × 1080'],['2560x1440','2560 × 1440']],default:'1280x720'},
+{key:'retina',cat:'display',name:'Retina output',desc:'Use HiDPI backing; increased resolution and memory use.',options:onOff,default:'0'},
+{key:'renderScale',cat:'display',name:'Internal render scale',desc:'Reduces internal resolution to improve performance.',options:[['Auto','Automatic'],['0.50','50%'],['0.75','75%'],['0.85','85%'],['1.0','100%']],default:'Auto'},
+{key:'texDim',cat:'display',name:'Texture detail limit',desc:'Streamed compressed texture cap; 0 means uncapped.',options:[['0','Uncapped'],['128','128 px'],['256','256 px'],['512','512 px'],['1024','1024 px']],default:'512'},
+{key:'upscale',cat:'display',name:'MetalFX upscaling',desc:'Select MetalFX scaling mode where supported.',options:[['temporal','Temporal'],['spatial','Spatial'],['bilinear','Bilinear'],['0','Off']],default:'temporal'},
+{key:'rtCompress',cat:'performance',name:'Render-target compression',desc:'Lossless tile-based compression for compatible targets.',options:onOff,default:'0'},
+{key:'paired',cat:'performance',name:'Paired wave shaders',desc:'Wave64 translation on Apple SIMD32 lanes.',options:onOff,default:'0'},
+{key:'serialCompute',cat:'performance',name:'Compute barriers',desc:'Scheduling mode for concurrent compute.',options:[['0','Explicit'],['direct','Direct'],['pipeline','Pipeline'],['1','Strict serial']],default:'0'},
+{key:'fastIR',cat:'performance',name:'Shader IR optimization',desc:'Metal shader converter optimization and safety policy.',options:[['nobounds','No bounds'],['nan','Bounds checks'],['0','Off'],['1','Mode 1'],['2','Mode 2'],['3','Mode 3']],default:'nobounds'},
+{key:'texback',cat:'performance',name:'Texture copy-back',desc:'GPU-to-CPU texture read-back behavior.',options:[['1','Enabled'],['0','Disabled'],['spec','Speculative']],default:'1'},
+{key:'workers',cat:'performance',name:'Storage workers',desc:'Concurrent DirectStorage decompression workers.',options:[['3','3 workers'],['4','4 workers'],['6','6 workers'],['8','8 workers'],['12','12 workers']],default:'6'},
+{key:'fault',cat:'performance',name:'Fault tracking',desc:'Watch mapped memory modifications (platform sensitive).',options:onOff,default:'0'},
+{key:'readWatch',cat:'performance',name:'CPU read-watch',desc:'Experimental texture copy-back diagnostics.',options:onOff,default:'0'},
+{key:'hwRT',cat:'performance',name:'Hardware ray tracing',desc:'Experimental hardware acceleration on supported GPUs.',options:onOff,default:'0'},
+{key:'keymap',cat:'controls',name:'Keyboard layout',desc:'PC gaming binds or legacy mapping.',options:[['pc','PC'],['legacy','Legacy']],default:'pc'},
+{key:'mouseSens',cat:'controls',name:'Mouse sensitivity',desc:'Relative mouse movement multiplier.',options:[['0.6','0.6×'],['0.8','0.8×'],['1.0','1.0×'],['1.2','1.2×'],['1.5','1.5×'],['2.0','2.0×']],default:'1.0'},
+{key:'mouseDeadzone',cat:'controls',name:'Stick deadzone',desc:'Right-stick deadzone compensation.',options:[['0','0%'],['0.08','8%'],['0.12','12%'],['0.16','16%'],['0.20','20%'],['0.30','30%']],default:'0.16'},
+{key:'steerRamp',cat:'controls',name:'Steering ramp',desc:'Smooth analog steering from keyboard input.',options:onOff,default:'1'},
+{key:'mute',cat:'controls',name:'Mute game audio',desc:'Mute title audio for troubleshooting.',options:onOff,default:'0'},
+{key:'stats',cat:'diagnostics',name:'GPU telemetry level',desc:'0 off; 2 timing breakdown; 3 per-shader diagnostics.',options:[['0','Off'],['1','Basic'],['2','GPU + CPU'],['3','Per-shader']],default:'0'},
+{key:'log',cat:'diagnostics',name:'Runtime logging',desc:'Amount of diagnostic data printed to the terminal.',options:[['off','Off'],['error','Error'],['warn','Warning'],['info','Info'],['debug','Debug'],['trace','Trace']],default:'warn'},
+{key:'gpuDebug',cat:'diagnostics',name:'Graphics capture',desc:'Automatically save bounded GPU snapshots and diagnostics.',options:onOff,default:'0'},
+{key:'diagnostics',cat:'diagnostics',name:'Diagnostic build',desc:'Build with debug/profiling features enabled.',options:onOff,default:'0'},
+{key:'prewarm',cat:'diagnostics',name:'Shader prewarm',desc:'Build all encountered pipelines during this launch.',options:onOff,default:'0'},
+{key:'cacheDir',cat:'advanced',name:'Shader cache directory',desc:'Custom translated shader cache path.',path:true,default:''},
+{key:'metalCache',cat:'advanced',name:'Metal cache directory',desc:'Custom Metal pipeline archive path.',path:true,default:''},
+{key:'dataDir',cat:'advanced',name:'Save data directory',desc:'External title save and persistent data root.',path:true,default:''},
+{key:'gameDir',cat:'advanced',name:'Game directory override',desc:'Optional root used by the runtime.',path:true,default:''},
+{key:'configFile',cat:'advanced',name:'Configuration file',desc:'Optional MacBox runtime configuration file.',path:true,file:true,default:''},
+{key:'shaderDir',cat:'advanced',name:'Shader override directory',desc:'Optional custom shader overrides.',path:true,default:''}
+];
+var state={gamePath:'',preset:'balanced',overrides:{},ram:0,hasMod:false};
+var section='quick',nav=0,launching=false,toastTimer=null;
+function host(action,extra){var msg={action:action};Object.assign(msg,extra||{});if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.macbox){window.webkit.messageHandlers.macbox.postMessage(msg);}}
+function esc(s){return String(s===undefined||s===null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function defFor(key){return defs.find(function(x){return x.key===key})}
+function valueOf(d){if(d.key==='preset')return state.preset;if(Object.prototype.hasOwnProperty.call(state.overrides,d.key))return state.overrides[d.key];if(presets[state.preset]&&Object.prototype.hasOwnProperty.call(presets[state.preset],d.key))return presets[state.preset][d.key];return d.default===undefined?'Auto':d.default}
+function labelOf(d){var val=valueOf(d);if(d.path)return val?val.split('/').pop():'System default';var opt=(d.options||[]).find(function(p){return p[0]===val});return opt?opt[1]:val}
+function save(){host('save',{state:{gamePath:state.gamePath,preset:state.preset,overrides:state.overrides}})}
+function toast(t){var el=document.getElementById('toast');el.textContent=t;el.style.display='block';if(toastTimer)clearTimeout(toastTimer);toastTimer=setTimeout(function(){el.style.display='none'},3700)}
+function renderNav(){var root=document.getElementById('navigation');root.innerHTML=categories.map(function(c,i){return '<div class="navbutton '+(section===c.id?'active':'')+'" data-nav="category" data-cat="'+esc(c.id)+'" role="button" tabindex="0" onclick="window.macboxSelectCategory(\''+c.id+'\')"><span class="symbol">'+c.symbol+'</span>'+c.name+'</div>'}).join('')}
+function render(){
+renderNav();var c=categories.find(function(x){return x.id===section});document.getElementById('sectionName').textContent=c.name.toUpperCase();document.getElementById('hardware').textContent=state.ram?state.ram+' GiB · APPLE SILICON':'APPLE SILICON';
+var path=state.gamePath||'No executable selected';
+var title=state.gamePath?state.gamePath.split('/').pop():'CHOOSE YOUR GAME';
+var modOn=valueOf(defFor('shvi'))==='1';
+var status=!state.gamePath?'Select your game executable to start':(modOn?(state.hasMod?'CHIEV-VI FILES FOUND':'CHIEV-VI FILES NOT FOUND — INSTALL FIRST'):'MOD LOADING DISABLED');
+var parts=['<h1 class="headline">'+esc(c.title)+'</h1>','<p class="intro">'+esc(c.desc)+'</p>'];
+if(section==='quick'){
+parts.push('<div class="hero"><div class="eyebrow">MACBOX / SELECTED TITLE</div><h2>'+esc(title)+'</h2><div class="path">'+esc(path)+'</div><div class="status '+(modOn&&!state.hasMod?'warning':'')+'">'+esc(status)+'</div></div>');
+parts.push('<div class="actionline"><button class="button primary" data-nav="action" data-act="launch" onclick="window.macboxAction(\'launch\')">▶ &nbsp; START GAME</button><button class="button secondary" data-nav="action" data-act="pick" onclick="window.macboxAction(\'pick\')">CHOOSE GAME</button><button class="button secondary" data-nav="action" data-act="reset" onclick="window.macboxAction(\'reset\')">RESET DEFAULTS</button></div>');
+}
+parts.push('<div class="group-title"><span>'+esc(section==='quick'?'SESSION OPTIONS':c.name+' OPTIONS')+'</span><small>◀ / ▶ TO CHANGE</small></div><div class="options">');
+defs.filter(function(d){return d.cat===section}).forEach(function(d){var isChanged=Object.prototype.hasOwnProperty.call(state.overrides,d.key);var tooltip=d.path?'Choose a path with Enter':'Adjust with Left / Right';parts.push('<div class="option" role="button" tabindex="0" aria-label="'+esc(d.name+': '+labelOf(d))+'" data-nav="option" data-key="'+esc(d.key)+'" title="'+tooltip+'" onclick="window.macboxAction(\'option\',\''+d.key+'\')"><div><div class="name">'+esc(d.name)+'</div><div class="info">'+esc(d.desc)+'</div></div><div class="right">'+(isChanged?'<span class="modified">CUSTOM</span>':'')+'<span class="arrow">‹</span><span class="value" title="'+esc(valueOf(d))+'">'+esc(labelOf(d))+'</span><span class="arrow">›</span></div></div>')});
+parts.push('</div>');document.getElementById('content').innerHTML=parts.join('');keepNavFocus();
+}
+function elements(){return Array.prototype.slice.call(document.querySelectorAll('[data-nav]'))}
+function keepNavFocus(){var list=elements();if(list.length===0)return;if(nav>=list.length)nav=list.length-1;if(nav<0)nav=0;list.forEach(function(el,i){el.classList.toggle('focused',i===nav)});list[nav].scrollIntoView({block:'nearest',behavior:'auto'})}
+function move(delta){var list=elements();nav=(nav+delta+list.length)%list.length;keepNavFocus()}
+function selected(){return elements()[nav]}
+function change(d,delta){if(!d||d.path){return}if(d.key==='preset'){var opts=d.options.map(function(a){return a[0]});var n=opts.indexOf(state.preset);state.preset=opts[(n+delta+opts.length)%opts.length];state.overrides={};toast('Preset applied; custom overrides reset');save();render();return}
+var choices=d.options.map(function(o){return o[0]});var current=valueOf(d);var index=choices.indexOf(current);var next=choices[((index<0?0:index)+delta+choices.length)%choices.length];state.overrides[d.key]=next;save();render()}
+function act(name,key){if(launching)return;if(name==='launch'){if(!state.gamePath){toast('Select a game executable before launching');return}save();launching=true;toast('Starting MacBox GDK…');host('launch',{state:{gamePath:state.gamePath,preset:state.preset,overrides:state.overrides}});return}if(name==='pick'){host('pickGame');return}if(name==='reset'){state.overrides={};save();toast('Custom settings cleared; preset defaults restored');render();return}if(name==='option'){var d=defFor(key);if(!d)return;if(d.path){host('pickPath',{key:key,file:!!d.file});return}change(d,1)}}
+window.macboxAction=act;
+window.macboxSelectCategory=function(cat){section=cat;nav=categories.findIndex(function(c){return c.id===cat});render()};
+window.macboxInit=function(incoming){state.gamePath=incoming.gamePath||'';state.preset=presets[incoming.preset]?incoming.preset:'balanced';state.overrides=incoming.overrides||{};state.ram=incoming.ram||0;state.hasMod=!!incoming.hasMod;render()};
+window.macboxGamePath=function(path,hasMod){state.gamePath=path;state.hasMod=!!hasMod;save();render();toast('Game executable selected')};
+window.macboxPath=function(key,path){if(!defFor(key))return;state.overrides[key]=path;save();render()};
+window.macboxError=function(message){launching=false;toast(message)};
+window.macboxController=function(action){handle(action)};
+function handle(action){
+if(action==='up')move(-1);else if(action==='down')move(1);
+else if(action==='left'||action==='right'){var el=selected();if(el&&el.dataset.nav==='option')change(defFor(el.dataset.key),action==='left'?-1:1);else if(el&&el.dataset.nav==='category'){move(action==='left'?-1:1)}}
+else if(action==='select'){var el=selected();if(!el)return;if(el.dataset.nav==='category'){window.macboxSelectCategory(el.dataset.cat)}else if(el.dataset.nav==='action'){act(el.dataset.act)}else if(el.dataset.nav==='option'){act('option',el.dataset.key)}}
+else if(action==='back'){section='quick';nav=0;render()}
+else if(action==='nextTab'||action==='previousTab'){var n=categories.findIndex(function(c){return c.id===section});window.macboxSelectCategory(categories[(n+(action==='nextTab'?1:-1)+categories.length)%categories.length].id)}
+}
+document.addEventListener('keydown',function(e){var key={'ArrowUp':'up','ArrowDown':'down','ArrowLeft':'left','ArrowRight':'right','Enter':'select',' ':'select','Escape':'back'}[e.key];if(key){e.preventDefault();handle(key)}else if(e.key==='PageDown'){e.preventDefault();handle('nextTab')}else if(e.key==='PageUp'){e.preventDefault();handle('previousTab')}},true);
+host('ready');render();
+})();
+</script>
+</body></html>
