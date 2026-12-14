@@ -3350,6 +3350,96 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 }
 
 impl Recording {
+    /// Capture the exact physical resources in this compute shader's translated
+    /// statically resolved descriptor uses, on both sides of one dispatch.
+    /// Dynamic indexing cannot be inferred from a root table alone: record it
+    /// as unknown instead of guessing 12/24 adjacent heap slots.
+    fn snap_target_io(
+        &mut self, p: &crate::pipeline::metal::MetalPipeline,
+        probe: &(usize, u64, String), before: bool,
+    ) {
+        use gdk_shader::{ResourceType, RootType};
+        let &(ord, hash, ref label) = probe;
+        let phase = if before { "pre" } else { "post" };
+        let Some((shader, _)) = p.stages.first() else {
+            crate::snap::note_metal_io_binding(format!("{phase} missing_shader_stage"), true);
+            return;
+        };
+        let Some(translated) = shader.translated() else {
+            crate::snap::note_metal_io_binding(format!("{phase} missing_shader_translation"), true);
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        for u in &translated.used {
+            if !matches!(u.kind, ResourceType::Srv | ResourceType::Uav) { continue; }
+            let is_uav = matches!(u.kind, ResourceType::Uav);
+            if !before && !is_uav { continue; }
+            // Only statically resolved texture descriptors have a trustworthy
+            // physical slot. Dynamic/bindless access needs a subsequent trace.
+            if u.root != RootType::Table || u.stride != 0 || u.dwords != 8 {
+                if before {
+                    crate::snap::note_metal_io_binding(format!(
+                        "unresolved stage={phase} root={:?} kind={:?} slot={} stride={} dwords={} off={}",
+                        u.root, u.kind, u.slot, u.stride, u.dwords, u.table_offset_dwords
+                    ), true);
+                }
+                continue;
+            }
+            let Some(Root::Table(table)) = self.roots[1].get(usize::from(u.slot)) else {
+                crate::snap::note_metal_io_binding(format!("{phase} unresolved_table root_slot={}", u.slot), true);
+                continue;
+            };
+            let Some((start, end, step, twin)) = self.heap_spans.into_iter().flatten()
+                .find(|(start, end, _, _)| *table >= *start && *table < *end)
+            else {
+                crate::snap::note_metal_io_binding(format!("{phase} unbound_heap table={table:#x}"), true);
+                continue;
+            };
+            let at = table.checked_add(u64::from(u.table_offset_dwords) * 4);
+            let Some(at) = at.filter(|&at| step > 0 && at >= start && at < end) else {
+                crate::snap::note_metal_io_binding(format!("{phase} bad_descriptor_offset table={table:#x}"), true);
+                continue;
+            };
+            let index = ((at - start) / step) as u32;
+            if index >= twin.count() {
+                crate::snap::note_metal_io_binding(format!("{phase} slot_out_of_heap index={index}"), true);
+                continue;
+            }
+            if !seen.insert((start, index, is_uav)) { continue; }
+            let (gpu, view, metadata, stride) = twin.inspect_slot_entry(index);
+            let (_, _, root) = twin.slot_resource(index);
+            let descriptor = crate::descriptor::view(at).map(|v| {
+                let placed = crate::descriptor::host::placed_texture(&v);
+                match placed.as_ref().unwrap_or(&*v) {
+                    crate::descriptor::View::Shader(resource, desc) =>
+                        format!("srv res={resource:#x} desc={desc:?}"),
+                    crate::descriptor::View::Unordered(resource, _, desc) =>
+                        format!("uav res={resource:#x} desc={desc:?}"),
+                    _ => "non_texture_view".to_owned(),
+                }
+            }).unwrap_or_else(|| "missing_title_view".to_owned());
+            let role = if is_uav { "uav" } else { "srv" };
+            let Some(tex) = twin.snapshot_slot_texture(index) else {
+                crate::snap::note_metal_io_binding(format!(
+                    "{phase} {role} slot={index} desc_va={at:#x} {descriptor} gpu={gpu:#x} view={view:#x} root={root:#x} no_retained_texture"
+                ), true);
+                continue;
+            };
+            let tag = format!("io-{phase}-{role}-s{index}-r{:x}", tex.resource_id);
+            let captured = crate::snap::enqueue_metal_io_texture(
+                &mut self.current.stream, &tex, ord, hash, label, tag,
+            );
+            crate::snap::note_metal_io_binding(format!(
+                "{phase} {role} slot={index} desc_va={at:#x} {descriptor} gpu={gpu:#x} view={view:#x} meta={metadata:#x} stride={stride} slot_root={root:#x} physical_root={:#x} physical_id={:#x} size={}x{} layers={} fmt={} console_fmt={} mip_base={} usage={:#x} evicted={} written_frame={} remake_epoch={} captured={captured}",
+                tex.handle, tex.resource_id, tex.width, tex.height, tex.depth_or_layers,
+                tex.format, tex.console_format, tex.base_mip, tex.usage, tex.is_evicted(),
+                tex.written.load(Ordering::Acquire),
+                crate::metal::texture::remake_generation(),
+            ), false);
+            if captured { self.current.keep.push(tex); }
+        }
+    }
+
     fn snap_after_call(&mut self, p: &crate::pipeline::metal::MetalPipeline, kind_tag: &'static str, work: u64) {
         if !crate::snap::capturing() {
             return;
@@ -3708,6 +3798,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             r.sync_local_dirty_shadows(false);
         }
         let hflags = r.prepare_compute_dispatch(p, &[]);
+        let io_probe = crate::snap::claim_metal_io_probe(r.pipeline as This);
+        if let Some(ref probe) = io_probe {
+            r.snap_target_io(p, probe, true);
+        }
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.writes_tex_uavs {
@@ -3720,6 +3814,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
+        if let Some(ref probe) = io_probe {
+            r.snap_target_io(p, probe, false);
+        }
         r.snap_after_call(p, "disp", u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]));
     });
 }
