@@ -907,10 +907,16 @@ pub(crate) fn enqueue_metal_io_texture(
             pitch.checked_mul(u64::from(tex.height))?.checked_mul(slices)
         })
         .and_then(|v| usize::try_from(v).ok());
+    // Reserve three slots and a quarter of the bytes for *post*-dispatch
+    // outputs, so input captures cannot consume the whole one-shot budget.
+    let before = tag.starts_with("io-pre-");
+    let slot_limit = if before { cfg.io_max_tex.saturating_sub(3) } else { cfg.io_max_tex };
+    let byte_limit = if before { cfg.io_max_bytes.saturating_sub(cfg.io_max_bytes / 4) } else { cfg.io_max_bytes };
     let fits = {
         let g = state().lock().unwrap_or_else(|e| e.into_inner());
-        g.io_readbacks < cfg.io_max_tex
-            && bytes.is_some_and(|n| g.io_bytes.checked_add(n).is_some_and(|sum| sum <= cfg.io_max_bytes))
+        bytes.is_some_and(|n| metal_readback_budget_allows(
+            g.io_readbacks, g.io_bytes, n, slot_limit, byte_limit,
+        ))
     };
     if !fits {
         let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
