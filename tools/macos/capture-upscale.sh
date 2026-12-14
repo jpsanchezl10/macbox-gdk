@@ -149,7 +149,7 @@ for file in session.log README.txt capture.meta; do
 done
 (cd "$DIR" && zip -qr "$OUT" "${items[@]}")
 
-STATUS=$(sed -n 's/^capture_status=\\([^ ]*\\).*/\\1/p' "$DIR/$SNAP/summary.txt" | tail -1)
+STATUS=$(awk -F'[ =]' '/^capture_status=/{print $2}' "$DIR/$SNAP/summary.txt" | tail -1)
 case "$STATUS" in
   complete)
     echo "Capture status: COMPLETE for the selected pass window and filters."

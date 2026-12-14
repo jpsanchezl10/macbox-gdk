@@ -995,9 +995,13 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     if phase != 3 {
         return;
     }
+    // Block capture reentry before exposing the idle phase. CPU encoding
+    // continues off-thread after the GPU readback waits.
+    METAL_DUMPING.store(true, Ordering::Release);
     PHASE.store(0, Ordering::Release);
     let Some(cfg) = config() else {
         clear_state(frame);
+        METAL_DUMPING.store(false, Ordering::Release);
         return;
     };
     let taken = {
@@ -1066,7 +1070,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
 
     // 1. Download present texture + all recorded shadow maps on one sync stream.
     let mut late_readback_complete = true;
-    let mut late_missing = 0usize;
+    let mut late_missing = usize::from(present_tex.is_none());
     let mut capture_errors = 0usize;
     let png_errors_before = PNG_WRITE_FAILURES.load(Ordering::Relaxed);
     let mut late_downloads: Vec<(String, u32, u32, u32, PixFmt, usize, usize, Handle, SendPtr, bool)> = Vec::new();
@@ -1131,8 +1135,6 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         };
         if let Some(pt) = present_tex {
             add_dl("present".to_owned(), pt, true);
-        } else {
-            late_missing += 1;
         }
         for (idx, sh) in taken.metal_shadows.iter().enumerate() {
             let name = format!(
@@ -1155,7 +1157,6 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     // GPU readback submissions and serial waits above stay on the Present
     // path. Only CPU decoding/compression and filesystem I/O move to the
     // worker, so a later frame cannot overwrite the captured present texture.
-    METAL_DUMPING.store(true, Ordering::Release);
     std::thread::spawn(move || {
     let _dump_guard = MetalDumpGuard;
     // 2. Write present.png + shadow maps.
