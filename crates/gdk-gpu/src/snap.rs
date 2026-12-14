@@ -615,6 +615,8 @@ struct SnapState {
     io_claimed: bool,
     io_notes: Vec<String>,
     io_readbacks: usize,
+    io_pre_readbacks: usize,
+    io_post_readbacks: usize,
     io_bytes: usize,
     io_missing: usize,
     /// Last *recorded* compute writer, not an execution-order guarantee.
@@ -928,11 +930,16 @@ pub(crate) fn enqueue_metal_io_texture(
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     if ok {
         g.io_readbacks += 1;
+        if before { g.io_pre_readbacks += 1; } else { g.io_post_readbacks += 1; }
         g.io_bytes += bytes.unwrap_or(0);
     } else {
         g.io_missing += 1;
     }
     ok
+}
+
+fn target_io_evidence_complete(required: bool, claimed: bool, pre: usize, post: usize, missing: usize) -> bool {
+    !required || (claimed && pre > 0 && post > 0 && missing == 0)
 }
 
 /// Avoid splitting an active render pass for an out-of-range or exhausted
@@ -1204,6 +1211,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         let _ = writeln!(summary, "io_target={target} claimed={} readbacks={} bytes={} missing={} max_tex={} max_mib={}",
             taken.io_claimed, taken.io_readbacks, taken.io_bytes, taken.io_missing,
             cfg.io_max_tex, cfg.io_max_bytes >> 20);
+        let _ = writeln!(summary, "io_pre_readbacks={} io_post_readbacks={}", taken.io_pre_readbacks, taken.io_post_readbacks);
         let _ = writeln!(summary, "io_writer_coverage=recorded_static_compute_only tracked={} map_overflow={} unknown_compute_writes={}",
             taken.io_writer_hints.len(), taken.io_writer_overflow, taken.io_unknown_writes);
         for note in &taken.io_notes { let _ = writeln!(summary, "io {note}"); }
@@ -1441,7 +1449,10 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
 
     capture_errors += PNG_WRITE_FAILURES.load(Ordering::Relaxed).saturating_sub(png_errors_before) as usize;
     let skipped: usize = taken.metal_skips.values().sum();
-    let capture_complete = (cfg.io_pipe.is_none() || (taken.io_claimed && taken.io_readbacks > 0 && taken.io_missing == 0)) && MetalCaptureQuality {
+    let capture_complete = target_io_evidence_complete(
+        cfg.io_pipe.is_some(), taken.io_claimed, taken.io_pre_readbacks,
+        taken.io_post_readbacks, taken.io_missing,
+    ) && MetalCaptureQuality {
         census_only: cfg.census_only,
         has_calls: !taken.calls.is_empty() || taken.mfx_claimed,
         inline_count: captured_inline,
@@ -2883,6 +2894,28 @@ mod tests {
         assert!(pipe_label_matches("vertex:vs_blit+pixel:ps_blit", "vs:"));
         assert!(pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "ps_deferred"));
         assert!(!pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "cs:"));
+    }
+
+    #[test]
+    fn target_io_requires_both_phases_and_reports_unknowns() {
+        assert!(target_io_evidence_complete(false, false, 0, 0, 0));
+        assert!(!target_io_evidence_complete(true, false, 0, 0, 0));
+        assert!(!target_io_evidence_complete(true, true, 2, 0, 0));
+        assert!(!target_io_evidence_complete(true, true, 0, 2, 0));
+        assert!(!target_io_evidence_complete(true, true, 2, 2, 1));
+        assert!(target_io_evidence_complete(true, true, 2, 2, 0));
+    }
+
+    #[test]
+    fn target_io_input_budget_reserves_output_capacity() {
+        let max_tex = 10usize;
+        let max_bytes = 32usize << 20;
+        let pre_tex = max_tex.saturating_sub(3);
+        let pre_bytes = max_bytes.saturating_sub(max_bytes / 4);
+        assert!(metal_readback_budget_allows(6, 20 << 20, 4 << 20, pre_tex, pre_bytes));
+        assert!(!metal_readback_budget_allows(7, 20 << 20, 1, pre_tex, pre_bytes));
+        assert!(!metal_readback_budget_allows(6, 24 << 20, 1, pre_tex, pre_bytes));
+        assert!(metal_readback_budget_allows(7, 24 << 20, 4 << 20, max_tex, max_bytes));
     }
 
     #[test]
