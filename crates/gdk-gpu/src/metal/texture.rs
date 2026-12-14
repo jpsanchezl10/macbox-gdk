@@ -1657,7 +1657,11 @@ fn invalidate_after_failed_submit(t: &Arc<MetalTexture>) {
     }
     t.needs_mip_upload.store(true, Ordering::Release);
     t.checked.store(u64::MAX, Ordering::Release);
-    enqueue_untried(t);
+    // An unbound texture may be reused later; preserve its retry state
+    // without uploading it unnecessarily while no view names it.
+    if t.live_slots.load(Ordering::Acquire) > 0 {
+        enqueue_untried(t);
+    }
 }
 
 /// Called only on the upload-preparation side, not the Metal submit worker.
@@ -1667,14 +1671,24 @@ pub(crate) fn recover_failed_submits() {
     if !FAILED_SUBMIT_RECOVERY.swap(false, Ordering::AcqRel) {
         return;
     }
-    let live: Vec<Arc<MetalTexture>> = {
+    let mut candidates: Vec<Arc<MetalTexture>> = {
         let viewed = VIEWED.read().unwrap_or_else(|e| e.into_inner());
-        viewed.iter()
-            .filter(|e| e.tex.live_slots.load(Ordering::Acquire) > 0)
-            .map(|e| e.tex.clone())
-            .collect()
+        viewed.iter().map(|e| e.tex.clone()).collect()
     };
-    for t in live {
+    {
+        let new = NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner());
+        candidates.extend(new.iter().cloned());
+    }
+    {
+        let pending = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
+        candidates.extend(pending.iter().cloned());
+    }
+    // New descriptor bindings may not yet have moved to VIEWED; include all
+    // three existing queues. A failed submission is rare, so one pointer
+    // sort avoids repeated invalidation of the same Metal texture.
+    candidates.sort_unstable_by_key(|t| Arc::as_ptr(t) as usize);
+    candidates.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    for t in candidates {
         invalidate_after_failed_submit(&t);
     }
     RETRY_FAILED.store(true, Ordering::Release);
@@ -5691,12 +5705,19 @@ mod tests {
             st.page_hashes = vec![9; 2];
         }
         t.tried.store(true, Ordering::Release);
+        t.live_slots.store(1, Ordering::Release);
         t.checked.store(40, Ordering::Release);
         invalidate_after_failed_submit(&t);
         assert_eq!(t.state.lock().unwrap_or_else(|e| e.into_inner()).hashes, [0, 0, 0, 0]);
         assert!(t.state.lock().unwrap_or_else(|e| e.into_inner()).page_hashes.iter().all(|&h| h == 0));
         assert!(t.needs_mip_upload.load(Ordering::Acquire));
         assert!(queued(&t), "recovery must reach the existing upload queue");
+        t.live_slots.store(0, Ordering::Release);
+        drain_untried();
+        t.needs_mip_upload.store(false, Ordering::Release);
+        invalidate_after_failed_submit(&t);
+        assert!(t.needs_mip_upload.load(Ordering::Acquire), "unbound textures must retain their retry");
+        assert!(!queued(&t), "an unused texture must not be uploaded just to repair its cache");
         test_done(&t);
         fm::force(None);
     }
