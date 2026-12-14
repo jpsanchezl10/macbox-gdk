@@ -3274,6 +3274,34 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if let Some(ref e) = exposure { r.fresh(e); }
         if let Some(ref rx) = reactive { r.fresh(rx); }
         r.current.stream.barrier();
+        // Capture the exact GPU-visible inputs *after* dirty uploads, clears,
+        // depth-twin preparation and barriers, but before MetalFX runs.
+        // This avoids guessing from a screenshot whether the error was already
+        // present in the title's color/depth/motion buffers.
+        let mfx_ord = crate::snap::claim_mfx_upscale(desc);
+        if let Some(ord) = mfx_ord {
+            let inputs = [
+                ("mfx-color-before", Some(&color)),
+                ("mfx-depth-before", depth.as_ref()),
+                ("mfx-motion-before", motion.as_ref()),
+                ("mfx-exposure-before", exposure.as_ref()),
+                ("mfx-reactive-before", reactive.as_ref()),
+            ];
+            for (tag, tex) in inputs {
+                if let Some(tex) = tex {
+                    let captured = crate::snap::enqueue_metal_tex_download(
+                        &mut r.current.stream,
+                        tex,
+                        ord,
+                        crate::snap::MFX_SNAPSHOT_PIPE,
+                        "native:K_TEMPORAL_UPSCALE",
+                        tag.to_owned(),
+                        false,
+                    );
+                    crate::snap::note_mfx_resource(tag, tex, captured);
+                }
+            }
+        }
         r.current.stream.temporal_upscale(
             color.handle,
             depth.as_ref().map_or(0, |t| t.handle),
@@ -3292,6 +3320,22 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
+        // This readback follows K_TEMPORAL_UPSCALE in the same ordered stream.
+        // The bridge commits MetalFX's internal work before later stream ops,
+        // so it samples the actual upscale result, not a guessed later present.
+        if let Some(ord) = mfx_ord {
+            let tag = "mfx-output-after";
+            let captured = crate::snap::enqueue_metal_tex_download(
+                &mut r.current.stream,
+                &target,
+                ord,
+                crate::snap::MFX_SNAPSHOT_PIPE,
+                "native:K_TEMPORAL_UPSCALE",
+                tag.to_owned(),
+                false,
+            );
+            crate::snap::note_mfx_resource(tag, &target, captured);
+        }
         target.gpu_wrote();
         r.undiscard(target.handle);
         r.current.keep.push(color);
