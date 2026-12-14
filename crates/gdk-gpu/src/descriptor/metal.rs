@@ -736,16 +736,33 @@ impl MetalHeap {
         self.handle
     }
 
-    /// Lock-free resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root)`.
-    /// Used by the compute barrier wave planner to detect buffer/texture hazards.
+    /// Coherent resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root)`.
+    /// Used by the compute barrier wave planner. A concurrent descriptor
+    /// rewrite can otherwise mix the *new* physical texture identity with an
+    /// *old* 24-byte Entry (or vice versa), causing false-negative RAW/WAW
+    /// hazards and suppressing a necessary Metal compute barrier.
+    ///
+    /// A late entry may be published by a GPU blit independently of this
+    /// stripe lock. While such a publication is pending, fail closed:
+    /// (0,0,0) makes the planner mark the access as unknown rather than
+    /// trusting an outdated entry. The GPU's descriptor update order itself
+    /// is unchanged; this only affects conservative hazard classification.
     #[inline]
     pub(crate) fn slot_resource(&self, index: u32) -> (u64, u64, u64) {
         let idx = index as usize;
         if idx >= self.count as usize {
             return (0, 0, 0);
         }
+        let _stripe = self.slot_locks[(idx >> 8) & (SLOT_LOCKS - 1)]
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let bit = 1u64 << (idx & 63);
+        if self.late_bits[idx >> 6].load(Ordering::Acquire) & bit != 0 {
+            return (0, 0, 0);
+        }
         let tex_root = self.slot_tex_root[idx].load(Ordering::Relaxed);
-        // SAFETY: `entries` holds `count` valid 24-byte `Entry` records for the lifetime of `self`.
+        // SAFETY: `entries` holds `count` 24-byte `Entry` records.
+        // Direct CPU entry changes are serialized by the stripe lock and
+        // GPU-late writes remain guarded by `late_bits` until published.
         let e = unsafe { self.entries.add(idx).read_volatile() };
         let buf_size = e.metadata & 0xffff_ffff;
         let tex = if tex_root != 0 { tex_root } else if e.gpu == 0 { e.view } else { 0 };
@@ -5248,10 +5265,13 @@ mod tests {
         let late = || h.late_bits[0].load(Ordering::Acquire) & (1 << 5) != 0;
         h.set(5, entry(10), false, None, None);
         assert_eq!(read(5), entry(10), "written at once");
+        assert_eq!(h.slot_resource(5), (10, 12, 0), "stable descriptor can be tracked exactly");
         h.set(5, entry(20), true, None, None);
         assert_eq!(read(5), entry(10), "work submitted before reads the old entry");
         h.set(5, entry(30), false, None, None);
         assert_eq!(read(5), entry(10), "a later entry waits behind the late one");
+        assert_eq!(h.slot_resource(5), (0, 0, 0),
+            "planner must treat a late descriptor as unknown, not reuse its stale physical resource");
         h.set(6, entry(40), false, None, None);
         assert_eq!(read(6), entry(40), "other slots are written at once");
         let mut stream = crate::metal::Stream::default();
@@ -5267,6 +5287,7 @@ mod tests {
         }
         assert_eq!(read(5), entry(30), "the GPU wrote the slot's last entry");
         assert!(!late(), "and the slot takes entries at once again");
+        assert_eq!(h.slot_resource(5), (30, 32, 0), "published descriptor is tracked exactly again");
         h.set(5, entry(50), false, None, None);
         assert_eq!(read(5), entry(50));
     }
