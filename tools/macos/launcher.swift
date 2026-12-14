@@ -3,6 +3,7 @@
 import AppKit
 import WebKit
 import GameController
+import UniformTypeIdentifiers
 
 private struct LauncherSettings: Codable {
     var gamePath: String
@@ -209,7 +210,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
         let panel = NSOpenPanel()
         panel.title = "Choose an Xbox Series executable"
         panel.message = "Select game_scarlett_master.exe or another supported .exe"
-        panel.allowedFileTypes = ["exe"]
+        panel.allowedContentTypes = [UTType(filenameExtension: "exe") ?? .data]
         panel.canChooseDirectories = false
         panel.allowsOtherFileTypes = false
         if !settings.gamePath.isEmpty {
@@ -367,6 +368,6 @@ guard args.count >= 2 else {
 let root = URL(fileURLWithPath: args[1], isDirectory: true)
 let game = args.count > 2 ? args[2] : nil
 let app = NSApplication.shared
-let delegate = Launcher(root: root, initialGame: game)
+private let delegate = Launcher(root: root, initialGame: game)
 app.delegate = delegate
 app.run()
