@@ -51,6 +51,10 @@ pub(crate) const MFX_SNAPSHOT_PIPE: u64 = 0x4d46_585f_5550_5343;
 const MAX_MFX_RAW_BYTES: usize = 32 << 20;
 /// Bounded capture extension for GPU frames that produce the G-buffer before their upscale.
 const MAX_MFX_WAIT_PRESENTS: u8 = 6;
+/// Bounded per-dispatch input/output tracer; separate from whole-pass capture.
+const DEFAULT_IO_MAX_TEX: u64 = 10;
+const DEFAULT_IO_MAX_MIB: u64 = 32;
+const MAX_IO_NOTES: usize = 192;
 
 const TRACE_SHADOW: u8 = 1;
 const TRACE_RG11: u8 = 2;
@@ -66,6 +70,9 @@ struct SnapConfig {
     shadows: bool,
     trace: u8,
     mfx_boundary: bool,
+    io_pipe: Option<String>,
+    io_max_tex: usize,
+    io_max_bytes: usize,
     screen_only: bool,
     census_only: bool,
     call_start: usize,
@@ -132,6 +139,11 @@ fn config() -> Option<&'static SnapConfig> {
             }
         }
         let mfx_boundary = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_MFX").ok().as_deref());
+        let io_pipe = std::env::var("MACBOX_SNAP_IO_PIPE").ok()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+        let io_max_tex = bounded_env_u64("MACBOX_SNAP_IO_MAX_TEX", DEFAULT_IO_MAX_TEX, 24) as usize;
+        let io_max_bytes = (bounded_env_u64("MACBOX_SNAP_IO_MAX_MIB", DEFAULT_IO_MAX_MIB, 128) as usize) << 20;
         let screen_only = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_SCREEN_ONLY").ok().as_deref());
         let census_only = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_CENSUS_ONLY").ok().as_deref());
         let call_start = bounded_env_u64("MACBOX_SNAP_CALL_START", 0, 1_000_000) as usize;
@@ -149,6 +161,9 @@ fn config() -> Option<&'static SnapConfig> {
             shadows,
             trace,
             mfx_boundary,
+            io_pipe = ?io_pipe,
+            io_max_tex,
+            io_max_bytes,
             screen_only,
             census_only,
             call_start,
@@ -160,7 +175,7 @@ fn config() -> Option<&'static SnapConfig> {
             auto_max,
             "MACBOX_SNAP enabled (manual go trigger or bounded automatic capture)"
         );
-        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, screen_only, census_only, call_start, call_end, max_inline_tex, max_inline_bytes, auto_every, auto_after, auto_max })
+        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, io_pipe, io_max_tex, io_max_bytes, screen_only, census_only, call_start, call_end, max_inline_tex, max_inline_bytes, auto_every, auto_after, auto_max })
     })
     .as_ref()
 }
@@ -596,6 +611,11 @@ struct SnapState {
     mfx_claimed: bool,
     mfx_notes: Vec<String>,
     mfx_missing: usize,
+    io_claimed: bool,
+    io_notes: Vec<String>,
+    io_readbacks: usize,
+    io_bytes: usize,
+    io_missing: usize,
     metal_reserved_slots: usize,
     metal_reserved_bytes: usize,
     metal_skips: std::collections::BTreeMap<&'static str, usize>,
@@ -808,6 +828,74 @@ impl MetalCaptureQuality {
     }
 }
 
+/// Claim at most one exact shader dispatch per manual snapshot. A distinct
+/// IO event ordinal links its pre and post readbacks; ordinary matched-call
+/// ordinals are unaffected and remain visible in the census.
+pub(crate) fn claim_metal_io_probe(pipeline: This) -> Option<(usize, u64, String)> {
+    let cfg = config()?;
+    let needle = cfg.io_pipe.as_ref()?;
+    if !capturing() || cfg.census_only || pipeline.is_null() { return None; }
+    let label = crate::pipeline::stage_label(pipeline);
+    if !label.to_ascii_lowercase().contains(needle) { return None; }
+    let hash = crate::pipeline::all_stage_hashes(pipeline).first().map_or(0, |&(_, h)| h);
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if g.io_claimed { return None; }
+    let ord = g.next_ord;
+    g.next_ord += 1;
+    g.io_claimed = true;
+    g.calls.push(CallEntry {
+        ord, pipe_hash: hash, pipe_label: label.clone(),
+        kind_tag: "io_probe", work: 1, render: None,
+    });
+    g.io_notes.push(format!("target ord={ord} pipe={hash:016x} ({label})"));
+    Some((ord, hash, label))
+}
+
+/// Diagnostic descriptor and physical resource identities. An unresolved
+/// dynamic binding must be reported rather than silently called correct.
+pub(crate) fn note_metal_io_binding(note: String, unresolved: bool) {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if unresolved { g.io_missing += 1; }
+    if g.io_notes.len() < MAX_IO_NOTES { g.io_notes.push(note); }
+}
+
+/// Small independent input/output budget; the regular frame budget
+/// and the MetalFX reservation still apply in enqueue_metal_tex_download.
+pub(crate) fn enqueue_metal_io_texture(
+    stream: &mut Stream, tex: &Arc<MetalTexture>, ord: usize,
+    hash: u64, label: &str, tag: String,
+) -> bool {
+    let Some(cfg) = config() else { return false; };
+    if cfg.io_pipe.is_none() { return false; }
+    let bytes = capture_pixfmt(tex.format, tex.console_format, false)
+        .and_then(|(_, bpp)| {
+            let pitch = u64::from(tex.width).checked_mul(bpp)?.next_multiple_of(256);
+            let slices = u64::from(tex.depth_or_layers.clamp(1, MAX_SLICES));
+            pitch.checked_mul(u64::from(tex.height))?.checked_mul(slices)
+        })
+        .and_then(|v| usize::try_from(v).ok());
+    let fits = {
+        let g = state().lock().unwrap_or_else(|e| e.into_inner());
+        g.io_readbacks < cfg.io_max_tex
+            && bytes.is_some_and(|n| g.io_bytes.checked_add(n).is_some_and(|sum| sum <= cfg.io_max_bytes))
+    };
+    if !fits {
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        g.io_missing += 1;
+        *g.metal_skips.entry("io_budget_or_format").or_default() += 1;
+        return false;
+    }
+    let ok = enqueue_metal_tex_download(stream, tex, ord, hash, label, tag);
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if ok {
+        g.io_readbacks += 1;
+        g.io_bytes += bytes.unwrap_or(0);
+    } else {
+        g.io_missing += 1;
+    }
+    ok
+}
+
 /// Avoid splitting an active render pass for an out-of-range or exhausted
 /// diagnostic readback. Its matched call still appears in the census.
 pub(crate) fn allow_metal_readback_pass(ord: usize) -> bool {
@@ -844,12 +932,13 @@ pub(crate) fn enqueue_metal_tex_download(
     is_rt0: bool,
 ) -> bool {
     let mfx_role = tag.starts_with("mfx-");
+    let io_role = tag.starts_with("io-");
     let Some(cfg) = config() else { return false; };
     // The GPU boundary is captured independently of the filtered shader pass range.
     if !mfx_role && (cfg.census_only || !capture_call_selected(ord, cfg.call_start, cfg.call_end)) {
         return false;
     }
-    if cfg.screen_only && !mfx_role
+    if cfg.screen_only && !mfx_role && !io_role
         && (tex.kind != crate::metal::texture::kind::TWO
             || tex.depth_or_layers != 1
             || tex.width < 640 || tex.height < 360)
@@ -1071,6 +1160,13 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     let _ = writeln!(summary, "=== RECENT TEXTURE PHYSICAL REMAKES ({} events, latest 128; may precede this capture) ===", remake_events.len());
     for event in &remake_events { let _ = writeln!(summary, "remake {event}"); }
     let _ = writeln!(summary, "capture_mode={}", if cfg.census_only { "census_only" } else { "readback" });
+    if let Some(ref target) = cfg.io_pipe {
+        let _ = writeln!(summary, "=== TARGETED SHADER INPUT/OUTPUT ===");
+        let _ = writeln!(summary, "io_target={target} claimed={} readbacks={} bytes={} missing={} max_tex={} max_mib={}",
+            taken.io_claimed, taken.io_readbacks, taken.io_bytes, taken.io_missing,
+            cfg.io_max_tex, cfg.io_max_bytes >> 20);
+        for note in &taken.io_notes { let _ = writeln!(summary, "io {note}"); }
+    }
     let _ = writeln!(summary, "capture_window={}..={} reserved_slots={} reserved_bytes={} max_slots={} max_mib={}",
         cfg.call_start, cfg.call_end, taken.metal_reserved_slots, taken.metal_reserved_bytes,
         cfg.max_inline_tex, cfg.max_inline_bytes >> 20);
@@ -1304,7 +1400,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
 
     capture_errors += PNG_WRITE_FAILURES.load(Ordering::Relaxed).saturating_sub(png_errors_before) as usize;
     let skipped: usize = taken.metal_skips.values().sum();
-    let capture_complete = MetalCaptureQuality {
+    let capture_complete = (cfg.io_pipe.is_none() || (taken.io_claimed && taken.io_readbacks > 0 && taken.io_missing == 0)) && MetalCaptureQuality {
         census_only: cfg.census_only,
         has_calls: !taken.calls.is_empty() || taken.mfx_claimed,
         inline_count: captured_inline,
