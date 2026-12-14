@@ -399,10 +399,16 @@ order **before** that dispatch, output capture **after** it. Their shared
 `pass_ord` identifies the same probed dispatch, independent of the later
 ordinary shader census ordinal.
 
-Unresolved bindless/dynamically indexed descriptors, missing Metal mirrors,
-unsupported formats and exhausted readback budgets are flagged explicitly.
-`io_target=... claimed=false` means the shader was not encountered during
-the manual capture interval. `capture_status=partial` is expected if any
+FSSM shaders can report nonzero descriptor strides: those are
+dynamically indexed ranges. The tracer now captures the **base-slot texture
+candidate** when one is mirrored; `dynamic_base_candidate=true` and
+`candidate` in the filename mean it is not proven to be the index actually
+sampled by the GPU. Dynamic indexing is still reported as unresolved.
+Four-dword buffer descriptors are listed as non-texture dependencies rather
+than falsely counted as missing textures. Other unresolved bindless
+descriptors, missing Metal mirrors, unsupported formats and exhausted
+readback budgets are flagged explicitly. `io_target=... claimed=false`
+means the shader was not encountered during the manual capture interval. `capture_status=partial` is expected if any
 requested dependency was not captured; do not interpret absent images as
 correct textures. Producer hints are **recording-order, statically resolved
 compute writes only**, not proof of GPU execution order or the actual last
