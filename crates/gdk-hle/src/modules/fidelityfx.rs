@@ -158,6 +158,9 @@ pub fn use_host_dir(dir: Option<&Path>) {
         tracing::info!(mode = spatial::mode_name(), "FidelityFX: using the native Metal upscaler");
         return;
     }
+    if std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref() == Some("0") {
+        tracing::warn!("FidelityFX: MetalFX Off selected; the title or configured host must provide its own upscaler");
+    }
     let Some(dir) = dir else {
         tracing::info!(
             "no FidelityFX folder (MACBOX_FIDELITYFX_DIR): a title's own FidelityFX DLLs run"

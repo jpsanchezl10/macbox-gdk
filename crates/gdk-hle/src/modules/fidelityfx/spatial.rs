@@ -38,8 +38,10 @@ fn mode() -> UpscaleMode {
     *MODE.get_or_init(|| mode_for(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref()))
 }
 
-fn selected_for(gpu: Option<&str>, spatial: Option<&str>) -> bool {
-    gpu == Some("metal") && spatial.map(str::trim) != Some("0")
+fn selected_for(gpu: Option<&str>, spatial: Option<&str>, mode: Option<&str>) -> bool {
+    gpu == Some("metal")
+        && spatial.map(str::trim) != Some("0")
+        && !matches!(mode.map(str::trim), Some("0" | "off" | "false" | "none"))
 }
 
 pub(super) fn selected() -> bool {
@@ -48,6 +50,7 @@ pub(super) fn selected() -> bool {
         selected_for(
             std::env::var("MACBOX_GPU").ok().as_deref(),
             std::env::var("MACBOX_FIDELITYFX_SPATIAL").ok().as_deref(),
+            std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref(),
         )
     })
 }
@@ -350,11 +353,14 @@ mod tests {
 
     #[test]
     fn metal_spatial_upscaler_defaults_on_for_metal() {
-        assert!(selected_for(Some("metal"), None));
-        assert!(selected_for(Some("metal"), Some("")));
-        assert!(selected_for(Some("metal"), Some("1")));
-        assert!(!selected_for(Some("metal"), Some("0")));
-        assert!(!selected_for(None, Some("1")));
+        assert!(selected_for(Some("metal"), None, None));
+        assert!(selected_for(Some("metal"), Some(""), Some("temporal")));
+        assert!(selected_for(Some("metal"), Some("1"), Some("spatial")));
+        assert!(selected_for(Some("metal"), Some("1"), Some("bilinear")));
+        assert!(!selected_for(Some("metal"), Some("0"), Some("temporal")));
+        assert!(!selected_for(Some("metal"), None, Some("0")));
+        assert!(!selected_for(Some("metal"), Some("1"), Some("off")));
+        assert!(!selected_for(None, Some("1"), Some("temporal")));
     }
 
     #[test]

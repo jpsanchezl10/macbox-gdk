@@ -276,6 +276,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
         // Otherwise an in-title exit can spawn another Wine runner indefinitely.
         env["MACBOX_TITLE_RELAUNCH"] = settings.overrides["titleRelaunch"] == "1" ? "1" : "0"
         env.removeValue(forKey: "MACBOX_TITLE_RELAUNCH_COUNT")
+        // The saved menu choice overrides inherited shell upscaler settings.
+        // "Off" must disable the native MetalFX provider, not select temporal.
+        let upscaler = settings.overrides["upscale"] ?? "temporal"
+        env["MACBOX_FIDELITYFX_METALFX"] = upscaler
+        env["MACBOX_FIDELITYFX_SPATIAL"] = upscaler == "0" ? "0" : "1"
         for (key, value) in settings.overrides.sorted(by: { $0.key < $1.key }) {
             guard key != "shvi" else { continue }
             switch key {
@@ -293,7 +298,6 @@ private final class Launcher: NSObject, NSApplicationDelegate, WKScriptMessageHa
             case "mute": if value == "1" { args.append("--mute") }
             case "steerRamp": args.append(value == "1" ? "--steer-ramp" : "--no-steer-ramp")
             case "hwRT": env["MACBOX_METAL_HW_RT"] = value
-            case "upscale": env["MACBOX_FIDELITYFX_METALFX"] = value
             case "gpu": args += ["--gpu", value]
             case "console": args += ["--console", value]
             case "window": args += ["--window", value]

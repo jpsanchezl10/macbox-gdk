@@ -40,8 +40,8 @@ Usage:
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
   balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
-  high        32+ GiB Mac:   Series S, 1600x900, no retina, full textures, FG on
-  quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
+  high        32+ GiB Mac:   Series S, 1600x900, max tex 512, render scale 85%, FG on
+  quality     32+ GiB Mac:   Series S, 1920x1080, max tex 512, render scale 100%, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
@@ -57,6 +57,7 @@ Display & Upscaling:
                                   resolution; only upscaling and frame generation output grow
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
   --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
+  --render-scale <scale>          Internal render scale (0.50 = 50%; preset default when omitted)
   --mod-menu | --no-mod-menu      Toggle optional ScriptHook VI/Chiev VI DLL loading
   --title-relaunch | --no-title-relaunch   Allow/deny game-requested process restarts
   --fps-hud | --no-fps-hud        In-window FPS/RAM HUD at launch; ` toggles it (MACBOX_FPS_HUD)
