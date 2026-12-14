@@ -358,6 +358,70 @@ The owner must confirm the artifact disappears, with MetalFX on and off,
 before the rendering issue can be marked fixed.
 
 
+## Scene-color first-writer ROI probe (opt-in; 128x128 tile)
+
+Capture 5 established a hard-edged bad tile at X=384..511, Y=384..511
+in 1280x720 RGBA16F **before** temporal resolve and MetalFX. The shader's
+dynamic base-slot candidates do not prove which descriptor the GPU sampled.
+The primary missing evidence is which **upstream writer first made the scene
+color bad**. This probe narrows that question without another full-frame,
+per-draw snapshot.
+
+On the dedicated investigation branch:
+
+```sh
+cd ~/macbox-gdk
+git fetch origin
+git switch fix/metal-scene-color-tile-corruption
+git pull --ff-only origin fix/metal-scene-color-tile-corruption
+MACBOX_SNAP_SCENE_ROI=1 MACBOX_SNAP_SCENE_ROI_START=0 MACBOX_SNAP_SCENE_ROI_MAX=6 \
+MACBOX_SNAP_PIPES=io_probe_only MACBOX_SNAP_MFX=1 MACBOX_SNAP_SCREEN_ONLY=1 \
+MACBOX_SNAP_SHADOWS=0 MACBOX_SNAP_TRACE=none MACBOX_SNAP_AUTO_EVERY=0 \
+  ./macbox.sh --gpu-debug --fg --stats 2 --log info
+```
+
+After the game has produced several normal frames and the visible square is
+present, trigger **one** manual capture in another Terminal:
+
+```sh
+cd ~/macbox-gdk
+bash tools/macos/capture-upscale.sh
+```
+
+The new summary section `COMPLETED SCENE-COLOR WRITER ROI` lists
+`scene_roi` writer hints and exact per-capture physical resource IDs.
+Each `io-scene-roi-...` image is a **256x128** crop: **left 128x128 is
+the suspect tile** `[384,512)x[384,512)`, and **right 128x128 is the
+adjacent left control tile** `[256,384)x[384,512)`. Raw half-float
+bytes are also saved. Inspect the images in the reported ordinal order,
+using the same physical resource ID, and identify the earliest *completed*
+captured boundary at which the square is corrupted. If the first crop is
+already corrupt, move the probe earlier in a subsequent source investigation;
+do not label the first captured writer the origin automatically.
+
+The probe recognizes the actual physical scene-color input of a *previous*
+native MetalFX handoff (not a guessed descriptor candidate), then captures
+that same physical texture **after complete render passes** or after
+**statically resolved** compute UAV writes. It does not sample unfinished
+render encoders and does not stall at each writer; existing bounded manual
+snapshot completion still waits for the GPU. The default is at most six
+256-KiB crops (1.5 MiB total), using the existing snapshot byte/slot
+reservation. `MACBOX_SNAP_SCENE_ROI_START=N` skips the first N matching
+writer boundaries, and `..._MAX=N` limits the number stored (max 12).
+The resulting hints are command-**recording** order, not guaranteed GPU
+execution/submit order; reconcile with completed command-list submissions
+before attributing causality.
+
+**Limits:** An alternated/recreated physical scene-color target may not
+match the previous MetalFX input; then `scene_roi captured=0` honestly
+reports no evidence. This diagnostic does not attribute dynamic/bindless
+compute writes, copy/resolve operations, clear-only render-target passes,
+or texture uploads. It cannot prove correct barriers, resource aliasing,
+source texture contents, or a repaired visual output. It also cannot
+magically eliminate the one-time manual capture stall. Do not enable it
+during normal play, disable mip trimming, globally disable compute-wave
+planning, or call the observed preceding writer a definitive fix.
+
 ## One-shot shader input/output tracer — rectangular material bug
 
 The shader-pass comparison for frame 3317 showed a rectangular patch in the
