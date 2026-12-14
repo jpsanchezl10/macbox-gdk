@@ -3571,7 +3571,9 @@ impl Recording {
                 _ => {}
             }
         }
-        let ord = crate::snap::note_metal_call_and_bufs(pipe_hash, &pipe_label, kind_tag, work, &bufs);
+        let ord = crate::snap::note_metal_call_and_bufs(
+            pipe_hash, &pipe_label, kind_tag, work, &bufs, p.capture_render,
+        );
         let rt0 = if !p.compute {
             self.colors
                 .first()
