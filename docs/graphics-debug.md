@@ -143,7 +143,7 @@ Every successfully captured role has a PNG approximation plus a bounded
 `.raw` file containing the original padded GPU download bytes (up to
 32 MiB per role), which is important for floating-point/HDR and motion
 data. The summary records the row pitch, dimensions, formats, scale,
-jitter, flags, and `captured=false` when a format or allocation cannot
+jitter, requested mode, flags, and `enqueued=false` when a format or allocation cannot
 be read. Do not interpret absent or unsupported inputs as zero-valued
 textures.
 
