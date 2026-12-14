@@ -991,7 +991,7 @@ pub(crate) fn enqueue_metal_tex_download(
     {
         return record_metal_capture_skip("screen_filter");
     }
-    let Some((pix_fmt, bpp)) = capture_pixfmt(tex.format, tex.console_format, mfx_role) else {
+    let Some((pix_fmt, bpp)) = capture_pixfmt(tex.format, tex.console_format, mfx_role || io_role) else {
         return record_metal_capture_skip("unsupported_format");
     };
     if tex.samples > 1 || tex.width == 0 || tex.height == 0 {
@@ -1401,8 +1401,11 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
             t.pipe_label, t.source_handle, t.source_resource_id, t.source_usage,
             t.source_base_mip, t.global_remake_generation, t.ord);
         // PNG display conversion loses HDR, signed motion and depth values.
-        // Save the original padded readback bytes only for explicitly opted-in MFX captures.
-        if t.tag.starts_with("mfx-") && t.total_bytes <= MAX_MFX_RAW_BYTES {
+        // Preserve raw bytes for the explicitly requested MFX and targeted
+        // shader IO captures; an RGB9E5 view over R32_UINT is display-decoded.
+        if (t.tag.starts_with("mfx-") || t.tag.starts_with("io-"))
+            && t.total_bytes <= MAX_MFX_RAW_BYTES
+        {
             let raw_name = format!("{name}.raw");
             match std::fs::write(out_dir.join(&raw_name), bytes) {
                 Ok(()) => { let _ = writeln!(summary, "  raw={raw_name} row_pitch={} slice_bytes={}", t.pitch, t.slice_bytes); }
