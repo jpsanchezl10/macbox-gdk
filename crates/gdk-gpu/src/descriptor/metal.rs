@@ -5154,6 +5154,35 @@ mod tests {
     }
 
     #[test]
+    fn mip_promotion_tracking_only_scans_trimmed_descriptor_slots() {
+        let Some(heap) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED mip_promotion_tracking_only_scans_trimmed_descriptor_slots: no Metal bridge");
+            return;
+        };
+        let res = crate::resource::test_texture_mips(128, 128, 28, 0, 4);
+        let full = crate::metal::texture::texture_for_srv(res, 28, 0).expect("full physical texture");
+        // Use a separate address to ensure the trimmed copy is not served
+        // from an already cached full-mip texture.
+        let trimmed_res = crate::resource::test_texture_mips(256, 256, 28, 0, 4);
+        let trimmed = crate::metal::texture::texture_for_srv(trimmed_res, 28, 3)
+            .expect("physically trimmed Metal texture");
+        assert_eq!(full.base_mip, 0);
+        assert_eq!(trimmed.base_mip, 3);
+
+        let is_trimmed = |i: u32| {
+            heap.trimmed_bits[(i as usize) >> 6].load(Ordering::Acquire)
+                & (1u64 << (i & 63)) != 0
+        };
+        heap.set_maybe_batched(2, Entry::default(), false, None, Some(&full), None);
+        assert!(!is_trimmed(2), "full-mip textures need no mapping-triggered scan");
+        heap.set_maybe_batched(3, Entry::default(), false, None, Some(&trimmed), None);
+        assert!(is_trimmed(3), "trimmed textures must be considered for promotion");
+        heap.set_maybe_batched(3, Entry::default(), false, None, None, None);
+        assert!(!is_trimmed(3), "cleared slots must not remain in the scan");
+        assert!(!is_trimmed(2));
+    }
+
+    #[test]
     fn late_entries_are_written_by_the_gpu_and_hold_later_ones_back() {
         let name = "late_entries_are_written_by_the_gpu_and_hold_later_ones_back";
         let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
