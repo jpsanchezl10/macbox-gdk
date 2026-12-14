@@ -60,6 +60,21 @@ menu on top of a running game. The Chiev VI **in-game** F4 overlay is a separate
 feature and its compatibility with Wine input and native Metal has not been
 verified.
 
+**Game process ownership and quitting:** The launcher hides its configuration
+window while the game runs, but **stays alive until the Wine runner exits**.
+It does not detach a child process and return a Terminal prompt while that
+child keeps printing logs. Closing the game window sends the normal MacBox
+title-shutdown sequence. If the title asks to launch another copy of itself
+using `XLaunchNewGame`, the launcher suppresses that relaunch by default so
+Quit does not reopen the game. The Quick Start toggle **Automatic game
+relaunch** permits such restarts explicitly when a title requires them.
+To reproduce previous CLI behavior, use `--title-relaunch`; to disable
+title-requested restarts in direct CLI mode, use `--no-title-relaunch`
+or `MACBOX_TITLE_RELAUNCH=0`. All modes have a safety limit of two
+automatically chained title relaunches per session to stop runaway loops.
+If an old already-running Wine session is stuck, the source changes only
+apply **after it has been stopped and launched again**.
+
 ---
 
 ### 2. Run a title (one command — auto-tuned for your Mac)
