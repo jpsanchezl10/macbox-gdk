@@ -2697,12 +2697,17 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) ->
     // A newly recorded write in this frame also forbids a global prelude copy.
     let preserve = map.get(&key).and_then(|old| {
         let plan = compatible_copy_plan(old, &t)?;
-        preservation_safe(
+        // The cache only records *observed* aliases. Check the live resource
+        // registry too: an unbound placed texture might already overlap the
+        // same console bytes and must never inherit stale GPU-only pixels.
+        let uniquely_placed = crate::resource::title_bytes(desc)
+            .is_some_and(|size| crate::resource::sole_texture_owner(memory, size, owner));
+        (uniquely_placed && preservation_safe(
             old.logical_owner.load(Ordering::Acquire), owner,
             old.gpu_written.load(Ordering::Acquire), old.written.load(Ordering::Acquire),
             crate::frame::current(), Arc::strong_count(old),
             old.live_slots.load(Ordering::Acquire),
-        ).then_some(PendingPreservation { old: old.clone(), new: t.clone(), plan })
+        )).then_some(PendingPreservation { old: old.clone(), new: t.clone(), plan })
     });
     if let Some(source) = preserve.as_ref() {
         // Do not upload stale title memory over the GPU-to-GPU copy. A
