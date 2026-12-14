@@ -3,28 +3,36 @@
 # --gpu-debug session. Requires MACBOX_SNAP_MFX=1 at launch.
 set -euo pipefail
 
-ROOT="$HOME/Library/Logs/macbox-gdk/graphics-debug"
-# Newer session directories can belong to dead or unrelated game instances.
-# Choose a recently *written* log that actually armed the MFX probe instead.
-# An optional explicit directory overrides discovery for unusual setups.
+ROOT="${MACBOX_CAPTURE_ROOT:-$HOME/Library/Logs/macbox-gdk/graphics-debug}"
+# macbox.sh names the session with its PID and execs gpu-debug-run.sh,
+# which preserves that PID for the life of the game. A quiet game may stop
+# updating its log for many minutes, so log age is NOT proof of inactivity.
+# Choose the newest MFX-armed session whose launcher process still exists.
+# Explicit MACBOX_CAPTURE_SESSION always wins.
 DIR="${MACBOX_CAPTURE_SESSION:-}"
 if [[ -z "$DIR" ]]; then
-  now=$(date +%s)
-  newest=0
   shopt -s nullglob
+  latest_armed=""
   for log in "$ROOT"/session-*/session.log; do
     grep -q 'mfx_boundary=true' "$log" || continue
-    modified=$(stat -f %m "$log" 2>/dev/null || echo 0)
-    age=$((now - modified))
-    if (( age >= 0 && age < 120 && modified > newest )); then
-      newest=$modified
-      DIR=${log%/session.log}
+    candidate=${log%/session.log}
+    latest_armed="$candidate"
+    pid=${candidate##*-}
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      DIR="$candidate"
     fi
   done
+  if [[ -z "$DIR" && -n "$latest_armed" ]]; then
+    # A custom launcher may not preserve the normal macbox.sh PID.
+    # Try the most recent armed session rather than falsely rejecting it;
+    # the manual trigger's completion check will detect an inactive game.
+    DIR="$latest_armed"
+    echo "WARNING: session process could not be confirmed; attempting capture in $DIR" >&2
+  fi
 fi
 if [[ -z "$DIR" || ! -f "$DIR/session.log" ]]; then
-  echo "No active MetalFX-enabled graphics session was found." >&2
-  echo "You can select the directory explicitly with MACBOX_CAPTURE_SESSION=/path/to/session." >&2
+  echo "No MetalFX-enabled graphics-debug session found in $ROOT." >&2
+  echo "Use MACBOX_CAPTURE_SESSION=/exact/session/path to select one." >&2
   exit 1
 fi
 if ! grep -q 'mfx_boundary=true' "$DIR/session.log"; then
