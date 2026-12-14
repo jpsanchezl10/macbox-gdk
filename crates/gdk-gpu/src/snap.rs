@@ -641,6 +641,7 @@ struct SnapState {
     scene_roi_captured: usize,
     scene_roi_failed: usize,
     scene_roi_first_pass_seen: bool,
+    scene_roi_pre_required: bool,
     scene_roi_pre_captured: usize,
     scene_roi_candidate_events: usize,
     scene_roi_notes: Vec<String>,
@@ -982,6 +983,7 @@ pub(crate) fn claim_scene_color_first_pass_load(
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     if g.scene_roi_first_pass_seen { return false; }
     g.scene_roi_first_pass_seen = true;
+    g.scene_roi_pre_required = load == 0;
     g.scene_roi_candidate_notes.push(format!(
         "first_seen_scene_color_pass physical_id={:#x} attachment_load={} attachment_store={} prepass_valid={}",
         tex.resource_id, load, store, load == 0,
@@ -989,8 +991,11 @@ pub(crate) fn claim_scene_color_first_pass_load(
     load == 0
 }
 
-fn scene_roi_evidence_complete(required: bool, captured: usize, failed: usize) -> bool {
-    !required || (captured > 0 && failed == 0)
+fn scene_roi_evidence_complete(
+    required: bool, captured: usize, failed: usize,
+    pre_required: bool, pre_captured: usize,
+) -> bool {
+    !required || (captured > 0 && failed == 0 && (!pre_required || pre_captured > 0))
 }
 
 fn scene_roi_bounds_fit(w: u32, h: u32) -> bool {
@@ -1422,10 +1427,11 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     }
     if cfg.scene_roi {
         let _ = writeln!(summary, "=== COMPLETED SCENE-COLOR WRITER ROI (suspect left, control right) ===");
-        let _ = writeln!(summary, "scene_roi seen={} captured={} failed={} first_pass_seen={} prepass_captured={} candidate_requests={} start={} max={} recording_order_only=true exact_prior_mfx_physical_identity=true",
+        let _ = writeln!(summary, "scene_roi seen={} captured={} failed={} first_pass_seen={} prepass_required={} prepass_captured={} candidate_requests={} start={} max={} recording_order_only=true exact_prior_mfx_physical_identity=true",
             taken.scene_roi_seen, taken.scene_roi_captured, taken.scene_roi_failed,
-            taken.scene_roi_first_pass_seen, taken.scene_roi_pre_captured,
-            taken.scene_roi_candidate_events, cfg.scene_roi_start, cfg.scene_roi_max);
+            taken.scene_roi_first_pass_seen, taken.scene_roi_pre_required,
+            taken.scene_roi_pre_captured, taken.scene_roi_candidate_events,
+            cfg.scene_roi_start, cfg.scene_roi_max);
         for note in &taken.scene_roi_notes { let _ = writeln!(summary, "scene_roi {note}"); }
         for note in &taken.scene_roi_candidate_notes { let _ = writeln!(summary, "scene_roi {note}"); }
         if taken.scene_roi_captured == 0 {
@@ -1673,6 +1679,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         taken.io_post_readbacks, taken.io_missing,
     ) && scene_roi_evidence_complete(
         cfg.scene_roi, taken.scene_roi_captured, taken.scene_roi_failed,
+        taken.scene_roi_pre_required, taken.scene_roi_pre_captured,
     ) && MetalCaptureQuality {
         census_only: cfg.census_only,
         has_calls: !taken.calls.is_empty() || taken.mfx_claimed,
@@ -3119,10 +3126,12 @@ mod tests {
 
     #[test]
     fn scene_roi_evidence_is_partial_when_no_writer_was_observed() {
-        assert!(scene_roi_evidence_complete(false, 0, 0));
-        assert!(!scene_roi_evidence_complete(true, 0, 0));
-        assert!(!scene_roi_evidence_complete(true, 1, 1));
-        assert!(scene_roi_evidence_complete(true, 1, 0));
+        assert!(scene_roi_evidence_complete(false, 0, 0, false, 0));
+        assert!(!scene_roi_evidence_complete(true, 0, 0, false, 0));
+        assert!(!scene_roi_evidence_complete(true, 1, 1, false, 0));
+        assert!(scene_roi_evidence_complete(true, 1, 0, false, 0));
+        assert!(!scene_roi_evidence_complete(true, 1, 0, true, 0));
+        assert!(scene_roi_evidence_complete(true, 2, 0, true, 1));
     }
 
     #[test]
