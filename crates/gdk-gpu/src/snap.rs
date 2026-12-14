@@ -970,6 +970,7 @@ pub(crate) fn enqueue_scene_color_writer_roi(
     const ROI_WIDTH: u32 = SCENE_ROI_SIZE * 2;
     const ROI_PITCH: u64 = (ROI_WIDTH as u64) * 8;
     const ROI_BYTES: usize = (ROI_PITCH as usize) * (SCENE_ROI_SIZE as usize);
+    let Some(m) = crate::metal::metal() else { return false; };
     {
         let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
         let index = g.scene_roi_seen;
@@ -986,12 +987,15 @@ pub(crate) fn enqueue_scene_color_writer_roi(
         }
         g.metal_reserved_slots += 1;
         g.metal_reserved_bytes += ROI_BYTES;
+        // Count reservations, not merely completed allocations, so concurrent
+        // command-list recorders cannot exceed the strict per-capture ceiling.
+        g.scene_roi_captured += 1;
     }
-    let Some(m) = crate::metal::metal() else { return false; };
     let Some(buf) = m.new_buffer(ROI_BYTES.next_multiple_of(65536)) else {
         let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
         g.metal_reserved_slots = g.metal_reserved_slots.saturating_sub(1);
         g.metal_reserved_bytes = g.metal_reserved_bytes.saturating_sub(ROI_BYTES);
+        g.scene_roi_captured = g.scene_roi_captured.saturating_sub(1);
         g.scene_roi_failed += 1;
         return false;
     };
@@ -1005,7 +1009,6 @@ pub(crate) fn enqueue_scene_color_writer_roi(
         ROI_PITCH, ROI_BYTES as u64);
 
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
-    g.scene_roi_captured += 1;
     let ord = g.next_ord;
     g.next_ord += 1;
     g.calls.push(CallEntry {
@@ -3045,6 +3048,17 @@ mod tests {
         assert!(pipe_label_matches("vertex:vs_blit+pixel:ps_blit", "vs:"));
         assert!(pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "ps_deferred"));
         assert!(!pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "cs:"));
+    }
+
+    #[test]
+    fn scene_roi_captures_the_exact_tile_and_its_left_neighbor() {
+        assert!(scene_roi_bounds_fit(1280, 720));
+        assert!(scene_roi_bounds_fit(512, 512));
+        assert!(!scene_roi_bounds_fit(511, 720));
+        assert!(!scene_roi_bounds_fit(1280, 511));
+        assert_eq!(SCENE_ROI_BAD, [384, 384]);
+        assert_eq!(SCENE_ROI_CONTROL, [256, 384]);
+        assert_eq!(SCENE_ROI_BAD[0] - SCENE_ROI_CONTROL[0], SCENE_ROI_SIZE);
     }
 
     #[test]
