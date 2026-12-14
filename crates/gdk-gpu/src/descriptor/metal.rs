@@ -952,6 +952,7 @@ impl MetalHeap {
             }
         }
         if !to_refresh.is_empty() {
+            MIP_SLOT_REFRESHES.fetch_add(to_refresh.len() as u64, Ordering::Relaxed);
             let mut pending = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
             pending.extend(to_refresh);
             self.forgotten_epoch.store(u64::MAX, Ordering::Release);
@@ -2215,6 +2216,13 @@ fn use_shard(wrap_id: u64) -> &'static Mutex<Option<UseMap>> {
 
 /// Slots forgotten because the wrap they named went.
 static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+/// Count of existing descriptor slots re-queued when a newly mapped finer
+/// mip requires reconstructing their physical Metal texture.
+static MIP_SLOT_REFRESHES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn mip_slot_refreshes() -> u64 {
+    MIP_SLOT_REFRESHES.load(Ordering::Relaxed)
+}
 
 /// Slots made null because their wrap went, so far.
 #[cfg(test)]
