@@ -771,9 +771,41 @@ pub(crate) fn note_metal_shadow_dsv(tex: Arc<MetalTexture>, pipe_hash: u64, pipe
 /// Allocates a Metal download for `tex` (all `0..slices.min(MAX_SLICES)`) on
 /// `stream` and registers it in `STATE`. Returns `true` if a download was
 /// recorded (caller should keep `tex` alive in `current.keep`).
-#[allow(clippy::too_many_arguments)]
 fn capture_call_selected(ord: usize, start: usize, end: usize) -> bool {
     ord >= start && ord <= end
+}
+
+/// Fail closed on an exhausted or overflowed byte/slot budget.
+fn metal_readback_budget_allows(slots: usize, bytes: usize, next: usize, max_slots: usize, max_bytes: usize) -> bool {
+    slots < max_slots && bytes.checked_add(next).is_some_and(|total| total <= max_bytes)
+}
+
+#[derive(Clone, Copy)]
+struct MetalCaptureQuality {
+    census_only: bool,
+    has_calls: bool,
+    inline_count: usize,
+    mfx_required: bool,
+    mfx_seen: bool,
+    mfx_missing: usize,
+    missing_late: usize,
+    skipped: usize,
+    write_errors: usize,
+    late_gpu_complete: bool,
+}
+
+impl MetalCaptureQuality {
+    fn is_complete(self) -> bool {
+        !self.census_only
+            && self.has_calls
+            && self.inline_count > 0
+            && (!self.mfx_required || self.mfx_seen)
+            && self.mfx_missing == 0
+            && self.missing_late == 0
+            && self.skipped == 0
+            && self.write_errors == 0
+            && self.late_gpu_complete
+    }
 }
 
 /// Avoid splitting an active render pass for an out-of-range or exhausted
@@ -786,7 +818,7 @@ pub(crate) fn allow_metal_readback_pass(ord: usize) -> bool {
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     let slots = if cfg.mfx_boundary { cfg.max_inline_tex.saturating_sub(6) } else { cfg.max_inline_tex };
     let bytes = cfg.max_inline_bytes.saturating_sub(if cfg.mfx_boundary { 64 << 20 } else { 0 });
-    if g.metal_reserved_slots >= slots || g.metal_reserved_bytes >= bytes {
+    if !metal_readback_budget_allows(g.metal_reserved_slots, g.metal_reserved_bytes, 1, slots, bytes) {
         *g.metal_skips.entry("readback_budget").or_default() += 1;
         return false;
     }
@@ -799,8 +831,8 @@ fn record_metal_capture_skip(reason: &'static str) -> bool {
     false
 }
 
-/// Ordered pass readbacks are explicitly scoped and reserved atomically.
-/// An earlier wide shader filter cannot silently consume 160 slots.
+/// Selected post-pass readbacks are explicitly scoped and reserved atomically.
+/// Matched-call ordinals describe *recording*, not GPU submission order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_metal_tex_download(
     stream: &mut Stream,
@@ -856,8 +888,9 @@ pub(crate) fn enqueue_metal_tex_download(
         } else {
             cfg.max_inline_bytes
         };
-        if g.metal_reserved_slots >= limit
-            || g.metal_reserved_bytes.saturating_add(total_usize) > bytes_limit
+        if !metal_readback_budget_allows(
+            g.metal_reserved_slots, g.metal_reserved_bytes, total_usize, limit, bytes_limit
+        )
         {
             *g.metal_skips.entry("readback_budget").or_default() += 1;
             return false;
@@ -1272,10 +1305,18 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
 
     capture_errors += PNG_WRITE_FAILURES.load(Ordering::Relaxed).saturating_sub(png_errors_before) as usize;
     let skipped: usize = taken.metal_skips.values().sum();
-    let capture_complete = !cfg.census_only && (!taken.calls.is_empty() || taken.mfx_claimed)
-        && captured_inline > 0 && skipped == 0 && taken.mfx_missing == 0
-        && (!cfg.mfx_boundary || taken.mfx_claimed)
-        && late_readback_complete && late_missing == 0 && capture_errors == 0;
+    let capture_complete = MetalCaptureQuality {
+        census_only: cfg.census_only,
+        has_calls: !taken.calls.is_empty() || taken.mfx_claimed,
+        inline_count: captured_inline,
+        mfx_required: cfg.mfx_boundary,
+        mfx_seen: taken.mfx_claimed,
+        mfx_missing: taken.mfx_missing,
+        missing_late: late_missing,
+        skipped,
+        write_errors: capture_errors,
+        late_gpu_complete: late_readback_complete,
+    }.is_complete();
     let _ = writeln!(summary, "capture_status={} skipped={} missing_mfx={} missing_late={} write_errors={} late_gpu_complete={}",
         if capture_complete { "complete" } else { "partial" },
         skipped, taken.mfx_missing, late_missing, capture_errors, late_readback_complete);
@@ -2706,6 +2747,34 @@ mod tests {
         assert!(pipe_label_matches("vertex:vs_blit+pixel:ps_blit", "vs:"));
         assert!(pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "ps_deferred"));
         assert!(!pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "cs:"));
+    }
+
+    #[test]
+    fn metal_readback_budget_reservation_rejects_exhaustion_and_overflow() {
+        assert!(metal_readback_budget_allows(0, 0, 64, 2, 128));
+        assert!(metal_readback_budget_allows(1, 64, 64, 2, 128));
+        assert!(!metal_readback_budget_allows(2, 64, 1, 2, 128));
+        assert!(!metal_readback_budget_allows(1, 64, 65, 2, 128));
+        assert!(!metal_readback_budget_allows(1, usize::MAX, 1, 2, usize::MAX));
+    }
+
+    #[test]
+    fn capture_status_never_claims_partial_or_census_evidence_as_complete() {
+        let complete = MetalCaptureQuality {
+            census_only: false, has_calls: true, inline_count: 3,
+            mfx_required: true, mfx_seen: true, mfx_missing: 0,
+            missing_late: 0, skipped: 0, write_errors: 0,
+            late_gpu_complete: true,
+        };
+        assert!(complete.is_complete());
+        assert!(!MetalCaptureQuality { census_only: true, ..complete }.is_complete());
+        assert!(!MetalCaptureQuality { inline_count: 0, ..complete }.is_complete());
+        assert!(!MetalCaptureQuality { mfx_seen: false, ..complete }.is_complete());
+        assert!(!MetalCaptureQuality { mfx_missing: 1, ..complete }.is_complete());
+        assert!(!MetalCaptureQuality { missing_late: 1, ..complete }.is_complete());
+        assert!(!MetalCaptureQuality { skipped: 1, ..complete }.is_complete());
+        assert!(!MetalCaptureQuality { write_errors: 1, ..complete }.is_complete());
+        assert!(!MetalCaptureQuality { late_gpu_complete: false, ..complete }.is_complete());
     }
 
     #[test]
