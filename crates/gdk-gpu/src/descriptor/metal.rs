@@ -933,8 +933,19 @@ impl MetalHeap {
         }
     }
 
-    fn trimmed_binding_needs_refresh(evicted: bool, finer_mip_ready: bool) -> bool {
+    fn texture_binding_needs_refresh(evicted: bool, finer_mip_ready: bool) -> bool {
     evicted || finer_mip_ready
+}
+
+/// A virtual-memory wrap change only needs to reconsider trimmed mip
+/// descriptors, whereas a physical Metal remake can invalidate *any* live
+/// texture descriptor, including full-mip GPU-written render targets.
+fn texture_refresh_scan_kind(last: (u64, u64), now: (u64, u64)) -> Option<bool> {
+    if last == now {
+        None
+    } else {
+        Some(last.1 != now.1)
+    }
 }
 
 /// A descriptor's words can remain unchanged while its source texture
@@ -951,11 +962,12 @@ impl MetalHeap {
         // Remaking a texture can evict the backing of an *unchanged* live
         // descriptor without advancing the virtual-memory wrap epoch.
         // Check both epochs; the evicted owner must not keep being sampled.
-        if *last == (epoch, generation) {
+        let Some(check_all_textures) = texture_refresh_scan_kind(*last, (epoch, generation)) else {
             return;
-        }
+        };
         let mut to_refresh = Vec::new();
-        for (word, flags) in self.trimmed_bits.iter().enumerate() {
+        let candidate_words = if check_all_textures { &self.tex_bits } else { &self.trimmed_bits };
+        for (word, flags) in candidate_words.iter().enumerate() {
             let mut candidates = flags.load(Ordering::Acquire);
             while candidates != 0 {
                 let bit = candidates.trailing_zeros() as usize;
@@ -967,7 +979,7 @@ impl MetalHeap {
                 let stripe = self.slot_locks[(index >> 8) & (SLOT_LOCKS - 1)]
                     .lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(tex) = stripe.get(&(index as u32))
-                    && trimmed_binding_needs_refresh(
+                    && texture_binding_needs_refresh(
                         tex.is_evicted(),
                         crate::metal::texture::live_view_needs_mip_promotion(tex),
                     )
@@ -4950,15 +4962,16 @@ mod tests {
 
     #[test]
     fn trimmed_bindings_refresh_after_replacement_even_without_new_wraps() {
-        // Old behavior considered only finer mips on non-evicted owners.
-        // A remade owner's is_evicted() made that predicate false, so the
-        // live heap slot could continue sampling the old allocation forever.
-        assert!(trimmed_binding_needs_refresh(true, false));
-        assert!(trimmed_binding_needs_refresh(false, true));
-        assert!(!trimmed_binding_needs_refresh(false, false));
-        // Remakes can happen while wrap_epoch remains fixed; a second
-        // generation must trigger another scan at the same wrap epoch.
-        assert_ne!((42u64, 8u64), (42u64, 9u64));
+        // A remade owner's is_evicted() made the old mip-promotion
+        // predicate false, so a descriptor could sample a retired texture.
+        assert!(texture_binding_needs_refresh(true, false));
+        assert!(texture_binding_needs_refresh(false, true));
+        assert!(!texture_binding_needs_refresh(false, false));
+        // Wrap changes scan trimmed owners; a physical remake with no wrap
+        // change scans all texture owners, including writable untrimmed ones.
+        assert_eq!(texture_refresh_scan_kind((42, 8), (42, 8)), None);
+        assert_eq!(texture_refresh_scan_kind((42, 8), (43, 8)), Some(false));
+        assert_eq!(texture_refresh_scan_kind((42, 8), (42, 9)), Some(true));
     }
 
     #[test]
