@@ -217,3 +217,35 @@ the first color buffer containing the missing/stale 128-pixel tiles.
 **Do not infer that a partially rendered intermediate image is corrupt
 merely because it is incomplete at that point in the pass.** Capture
 readbacks after a known pass boundary when determining the cause.
+
+
+### Full-screen color-pass capture after diagnosing the MFX input
+
+When the pre-upscale color already contains the 128-pixel tile artifacts,
+the next step is to capture screen-sized rendering outputs without wasting
+the 160 texture slots on unrelated small or 3D UAVs:
+
+```sh
+cd ~/macbox-gdk
+MACBOX_SNAP_PIPES='PS_,CS_' MACBOX_SNAP_SCREEN_ONLY=1 \
+MACBOX_SNAP_MFX=1 MACBOX_SNAP_AUTO_EVERY=0 \
+  ./macbox.sh --gpu-debug --fg --stats 2 --log info
+```
+
+`MACBOX_SNAP_SCREEN_ONLY=1` limits normal post-pass texture readbacks to
+single-layer, two-dimensional textures at least 640x360. It does **not**
+suppress the MetalFX input/output boundary textures, which may be smaller
+(e.g. exposure). Shader-call metadata is still recorded.
+
+The opt-in MFX capture no longer ends at the first Present merely because
+the geometry passes ran: it continues until the first native upscale dispatch
+is observed, **up to six Present events**. If no upscale is observed, the
+snapshot still completes with `mfx_dispatch_seen=false` in the summary.
+This avoids falsely treating a geometry-only snapshot as a complete
+post-processing capture. A capture may span multiple title presentation
+intervals, so correlate textures by their order and actual resource identity,
+not by the assumption that they all represent a single instant.
+
+Reproduce the corruption while the game is running, then trigger using
+`bash tools/macos/capture-upscale.sh` in a second Terminal. Upload the ZIP.
+These flags are for this investigation, not recommended normal-play settings.
