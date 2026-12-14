@@ -229,16 +229,44 @@ pub(crate) fn view_class(f: u64) -> u64 {
     }
 }
 
-/// Whether Metal makes a view in format `view` of a texture in `of`:
-/// compressed formats only of their own class (the sRGB twin); Metal stops
-/// the process on any other (D3D12 takes block formats of one block size
-/// as castable, and the title reads memory so). Uncompressed ones of a
-/// size are the caller's to check.
+/// Storage bytes per texel for the uncompressed Metal pixel formats this
+/// backend creates. Different byte counts cannot share an MTLTexture view:
+/// the view would reinterpret a different memory stride. Depth/stencil plane
+/// views retain the full backing pixel's storage width.
+fn uncompressed_bytes(f: u64) -> Option<u8> {
+    use mtl::*;
+    Some(match f {
+        A8_UNORM | R8_UNORM | R8_SNORM | R8_UINT | R8_SINT | STENCIL8 => 1,
+        R16_UNORM | R16_SNORM | R16_UINT | R16_SINT | R16_FLOAT
+        | RG8_UNORM | RG8_SNORM | RG8_UINT | RG8_SINT
+        | B5G6R5_UNORM | ABGR4_UNORM | BGR5A1_UNORM | DEPTH16_UNORM => 2,
+        R32_UINT | R32_SINT | R32_FLOAT
+        | RG16_UNORM | RG16_SNORM | RG16_UINT | RG16_SINT | RG16_FLOAT
+        | RGBA8_UNORM | RGBA8_UNORM_SRGB | RGBA8_SNORM | RGBA8_UINT | RGBA8_SINT
+        | BGRA8_UNORM | BGRA8_UNORM_SRGB
+        | RGB10A2_UNORM | RGB10A2_UINT | RG11B10_FLOAT | RGB9E5_FLOAT
+        | DEPTH32_FLOAT => 4,
+        RG32_UINT | RG32_SINT | RG32_FLOAT
+        | RGBA16_UNORM | RGBA16_SNORM | RGBA16_UINT | RGBA16_SINT | RGBA16_FLOAT
+        | DEPTH32_FLOAT_STENCIL8 | X32_STENCIL8 => 8,
+        RGBA32_UINT | RGBA32_SINT | RGBA32_FLOAT => 16,
+        _ => return None,
+    })
+}
+
+/// Whether a Metal pixel-format view can use the same underlying storage.
+/// Compressed formats only support their sRGB partner. Uncompressed formats
+/// must have equal bytes per texel; a different stride needs a separately
+/// allocated texture with a matching layout, not a view on the old one.
+/// Preserve the depth/stencil plane view used by the existing backend.
 pub(crate) fn view_compatible(of: u64, view: u64) -> bool {
     if compressed(of) || compressed(view) {
         return view_class(of) == view_class(view);
     }
-    true
+    if of == view {
+        return true;
+    }
+    matches!((uncompressed_bytes(of), uncompressed_bytes(view)), (Some(a), Some(b)) if a == b)
 }
 
 pub(crate) fn has_depth(mtl: u64) -> bool {
@@ -280,7 +308,11 @@ mod tests {
         assert!(view_compatible(BC1_RGBA_SRGB, BC1_RGBA));
         assert!(!view_compatible(142, BC7_RGBA_UNORM_SRGB), "BC5 as BC7: Metal stops the process");
         assert!(!view_compatible(BC1_RGBA, RGBA8_UNORM), "block as plain");
-        assert!(view_compatible(RGBA8_UNORM, RGBA16_FLOAT), "plain formats: the caller checks sizes");
+        assert!(view_compatible(RGBA8_UNORM, BGRA8_UNORM), "equal-stride color views are eligible");
+        assert!(view_compatible(R32_UINT, RGB9E5_FLOAT), "R32_UINT backing of RGB9E5 can be viewed");
+        assert!(!view_compatible(RGBA8_UNORM, RGBA16_FLOAT), "4-byte and 8-byte texels require separate Metal textures");
+        assert!(!view_compatible(R8_UINT, RGBA8_UINT), "1-byte and 4-byte texels cannot be aliased as a view");
+        assert!(view_compatible(DEPTH32_FLOAT_STENCIL8, X32_STENCIL8), "stencil plane retains backing storage");
     }
 
     #[test]
