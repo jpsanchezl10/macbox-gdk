@@ -5723,6 +5723,21 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_srv_pixel_stride_gets_separate_backing_texture() {
+        needs_bridge!("incompatible_srv_pixel_stride_gets_separate_backing_texture");
+        let res = crate::resource::test_texture(64, 64, 28, 0);
+        let (memory, _) = crate::resource::texture_memory(res).expect("source texture");
+        let rgba8 = texture_for_srv(res, 28, 0).expect("RGBA8 resource");
+        let rgba16 = texture_for_srv(res, 10, 0).expect("RGBA16F view requires a distinct resource");
+        assert!(!Arc::ptr_eq(&rgba8, &rgba16), "different texel byte widths must not use the same Metal texture");
+        assert_eq!(rgba8.format, format::mtl::RGBA8_UNORM);
+        assert_eq!(rgba16.format, format::mtl::RGBA16_FLOAT);
+        forget_at(memory as u64);
+        drop(rgba8);
+        drop(rgba16);
+    }
+
+    #[test]
     fn newly_mapped_finer_mips_require_recreating_a_trimmed_texture() {
         // A view of mip 0 was already created, but only mips 3+ were
         // physically mapped at that point. Mapping mip 1 must rebuild
