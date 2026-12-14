@@ -46,6 +46,8 @@ separate backing-texture path with the appropriate layout.
 
 A bridge-rejected upload submission now raises a recovery request, handled
 on the next upload-preparation pass (not under GPU submit-worker locks).
+This includes rejected command batches with zero-copy uploads and no staging
+buffer; those cases cannot be detected from staging-resource counts alone.
 Previously bound and newly bound CPU-fed textures have cached subresource
 hashes invalidated and receive retries; temporarily unbound textures retain
 that requirement until rebound. A failed submission may still produce an
@@ -103,6 +105,14 @@ metadata-only fields in its header:
   previously unavailable finer mips become mapped.
 - `texture_cache`: cached/active/zero/untried textures and subresource
   coverage statistics from the existing Metal texture telemetry.
+- For matched graphics calls, a `render` line includes the Metal-translated
+  blend words per color attachment, sample count, alpha-to-coverage, depth
+  comparison/write, stencil, culling, front-face winding, depth clipping and
+  topology. The metadata comes from the immutable pipeline description,
+  not from title shader source or image data. Enable `ps:` in the snapshot
+  filter for targeted foliage, particle and lighting draw inspection.
+  These fields are retained per pipeline **only with snapshots enabled**,
+  avoiding significant overhead during normal sessions.
 
 These are cumulative counters from process startup, **not** a proof that
 the corresponding defect occurred in the captured pass. Compare snapshots
