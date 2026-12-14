@@ -261,7 +261,7 @@ pub(crate) struct MetalPipeline {
     pub(crate) depth: Handle,
     pub(crate) raster: Raster,
     /// Immutable source state for matched GPU snapshot draw calls.
-    pub(crate) capture_render: Option<CaptureRenderState>,
+    pub(crate) capture_render: Option<Box<CaptureRenderState>>,
     /// Where each stage's bindings are (the stages in `stages`' order).
     pub(crate) layout: Layout,
     pub(crate) stages: Vec<(Arc<Shader>, Visibility)>,
@@ -925,7 +925,8 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
-        let capture_render = Some(CaptureRenderState::from_parts(&targets, &depth_args, &raster));
+        let capture_render = crate::snap::enabled()
+            .then(|| Box::new(CaptureRenderState::from_parts(&targets, &depth_args, &raster)));
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
