@@ -47,6 +47,8 @@ const MAX_RF_DOWNLOADS: usize = 24;
 /// Synthetic pipeline identity for the native MetalFX upscaler boundary.
 pub(crate) const MFX_SNAPSHOT_PIPE: u64 = 0x4d46_585f_5550_5343;
 const MAX_MFX_RAW_BYTES: usize = 32 << 20;
+/// Bounded capture extension for GPU frames that produce the G-buffer before their upscale.
+const MAX_MFX_WAIT_PRESENTS: u8 = 6;
 
 const TRACE_SHADOW: u8 = 1;
 const TRACE_RG11: u8 = 2;
@@ -62,6 +64,7 @@ struct SnapConfig {
     shadows: bool,
     trace: u8,
     mfx_boundary: bool,
+    screen_only: bool,
     auto_every: u64,
     auto_after: u64,
     auto_max: u64,
@@ -122,6 +125,7 @@ fn config() -> Option<&'static SnapConfig> {
             }
         }
         let mfx_boundary = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_MFX").ok().as_deref());
+        let screen_only = mfx_capture_opted_in(std::env::var("MACBOX_SNAP_SCREEN_ONLY").ok().as_deref());
         let auto_every = bounded_env_u64("MACBOX_SNAP_AUTO_EVERY", 0, 1_000_000);
         let auto_after = bounded_env_u64("MACBOX_SNAP_AUTO_AFTER", 90, 1_000_000);
         let auto_max = bounded_env_u64("MACBOX_SNAP_AUTO_MAX", 48, 120);
@@ -133,12 +137,13 @@ fn config() -> Option<&'static SnapConfig> {
             shadows,
             trace,
             mfx_boundary,
+            screen_only,
             auto_every,
             auto_after,
             auto_max,
             "MACBOX_SNAP enabled (manual go trigger or bounded automatic capture)"
         );
-        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, auto_every, auto_after, auto_max })
+        Some(SnapConfig { dir, pipes, shadows, trace, mfx_boundary, screen_only, auto_every, auto_after, auto_max })
     })
     .as_ref()
 }
@@ -148,6 +153,7 @@ fn config() -> Option<&'static SnapConfig> {
 static PHASE: AtomicU8 = AtomicU8::new(0);
 static SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
 static EMPTY_CAP_FRAMES: AtomicU8 = AtomicU8::new(0);
+static MFX_WAIT_PRESENTS: AtomicU8 = AtomicU8::new(0);
 /// The next presented frame eligible for an automatic capture. Zero means
 /// uninitialized so the initial delay starts at the first observed Present.
 static AUTO_NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -736,7 +742,17 @@ pub(crate) fn enqueue_metal_tex_download(
     tag: String,
     is_rt0: bool,
 ) -> bool {
-    let Some((pix_fmt, bpp)) = capture_pixfmt(tex.format, tex.console_format, tag.starts_with("mfx-")) else {
+    let mfx_role = tag.starts_with("mfx-");
+    // Skip small and 3D UAVs that exhausted the previous 160-slot snapshot
+    // before later lighting passes. Preserve all MFX input/output roles.
+    if config().is_some_and(|c| c.screen_only) && !mfx_role
+        && (tex.kind != crate::metal::texture::kind::TWO
+            || tex.depth_or_layers != 1
+            || tex.width < 640 || tex.height < 360)
+    {
+        return false;
+    }
+    let Some((pix_fmt, bpp)) = capture_pixfmt(tex.format, tex.console_format, mfx_role) else {
         return false;
     };
     if tex.samples > 1 || tex.width == 0 || tex.height == 0 {
@@ -871,6 +887,10 @@ pub(crate) fn note_metal_call_and_bufs(
     ord
 }
 
+fn should_wait_for_mfx(enabled: bool, seen: bool, presents: u8) -> bool {
+    enabled && !seen && presents < MAX_MFX_WAIT_PRESENTS
+}
+
 pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture>>) {
     let phase = PHASE.load(Ordering::Acquire);
     if phase == 1 {
@@ -878,20 +898,27 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         state().lock().unwrap_or_else(|e| e.into_inner()).seq = seq;
         EMPTY_CAP_FRAMES.store(0, Ordering::Relaxed);
+        MFX_WAIT_PRESENTS.store(0, Ordering::Relaxed);
         PHASE.store(2, Ordering::Release);
         tracing::info!(snap = seq, frame, "MACBOX_SNAP: armed for next frame (metal)");
         return;
     }
     if phase == 2 {
-        let has_work = {
+        let (has_work, mfx_seen) = {
             let g = state().lock().unwrap_or_else(|e| e.into_inner());
-            !g.calls.is_empty() || !g.metal_shadows.is_empty()
+            (!g.calls.is_empty() || !g.metal_shadows.is_empty(), g.mfx_claimed)
         };
+        // G-buffer work can precede asynchronous lighting/upscaling.
+        // Wait for the first MFX dispatch, or stop after six presents.
+        let mfx_waits = MFX_WAIT_PRESENTS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if should_wait_for_mfx(config().is_some_and(|c| c.mfx_boundary), mfx_seen, mfx_waits) {
+            return;
+        }
         if !has_work && EMPTY_CAP_FRAMES.fetch_add(1, Ordering::Relaxed) < 4 {
             return;
         }
         PHASE.store(3, Ordering::Release);
-        tracing::info!(frame, "MACBOX_SNAP: captured commands (metal), waiting 1 frame for GPU execution");
+        tracing::info!(frame, mfx_seen, mfx_waits, "MACBOX_SNAP: captured commands (metal), waiting 1 frame for GPU execution");
         return;
     }
     if phase != 3 {
@@ -932,6 +959,9 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         crate::descriptor::metal::mip_slot_refreshes()
     );
     let _ = writeln!(summary, "texture_cache {}", crate::metal::texture::debug_stats());
+    let _ = writeln!(summary, "capture_policy mfx_boundary={} screen_only={} mfx_dispatch_seen={} mfx_wait_presents={} mfx_wait_limit={}",
+        cfg.mfx_boundary, cfg.screen_only, taken.mfx_claimed,
+        MFX_WAIT_PRESENTS.load(Ordering::Relaxed), MAX_MFX_WAIT_PRESENTS);
     if !taken.mfx_notes.is_empty() {
         let _ = writeln!(summary, "\n=== METALFX UPSCALE BOUNDARY ===");
         for note in &taken.mfx_notes {
@@ -2524,6 +2554,15 @@ fn has_stage_prefix(s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mfx_wait_is_bounded_and_stops_when_upscale_seen() {
+        assert!(should_wait_for_mfx(true, false, 1));
+        assert!(should_wait_for_mfx(true, false, MAX_MFX_WAIT_PRESENTS - 1));
+        assert!(!should_wait_for_mfx(true, false, MAX_MFX_WAIT_PRESENTS));
+        assert!(!should_wait_for_mfx(true, true, 1));
+        assert!(!should_wait_for_mfx(false, false, 1));
+    }
 
     #[test]
     fn documented_pipeline_stage_filters_match_real_stage_labels() {
