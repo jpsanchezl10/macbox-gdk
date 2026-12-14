@@ -935,6 +935,10 @@ pub(crate) fn tracked_mfx_scene_color() -> Option<Arc<MetalTexture>> {
         .as_ref().filter(|tex| !tex.is_evicted()).cloned()
 }
 
+fn scene_roi_evidence_complete(required: bool, captured: usize, failed: usize) -> bool {
+    !required || (captured > 0 && failed == 0)
+}
+
 fn scene_roi_bounds_fit(w: u32, h: u32) -> bool {
     [SCENE_ROI_BAD, SCENE_ROI_CONTROL].iter().all(|&[x, y]| {
         x.checked_add(SCENE_ROI_SIZE).is_some_and(|end| end <= w)
@@ -1608,6 +1612,8 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     let capture_complete = target_io_evidence_complete(
         cfg.io_pipe.is_some(), taken.io_claimed, taken.io_pre_readbacks,
         taken.io_post_readbacks, taken.io_missing,
+    ) && scene_roi_evidence_complete(
+        cfg.scene_roi, taken.scene_roi_captured, taken.scene_roi_failed,
     ) && MetalCaptureQuality {
         census_only: cfg.census_only,
         has_calls: !taken.calls.is_empty() || taken.mfx_claimed,
@@ -3050,6 +3056,14 @@ mod tests {
         assert!(pipe_label_matches("vertex:vs_blit+pixel:ps_blit", "vs:"));
         assert!(pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "ps_deferred"));
         assert!(!pipe_label_matches("mesh:ms_transform+pixel:ps_deferred", "cs:"));
+    }
+
+    #[test]
+    fn scene_roi_evidence_is_partial_when_no_writer_was_observed() {
+        assert!(scene_roi_evidence_complete(false, 0, 0));
+        assert!(!scene_roi_evidence_complete(true, 0, 0));
+        assert!(!scene_roi_evidence_complete(true, 1, 1));
+        assert!(scene_roi_evidence_complete(true, 1, 0));
     }
 
     #[test]
