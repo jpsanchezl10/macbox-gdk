@@ -5,12 +5,29 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
+# Native controller/keyboard prelaunch menu. Explicit CLI commands continue to
+# work unchanged; MACBOX_MENU=0 keeps the historical no-args launch behavior.
+case "${1:-}" in
+    menu|--menu)
+        shift
+        exec sh "$ROOT/tools/macos/launcher.sh" "$@"
+        ;;
+    "")
+        if [ "${MACBOX_MENU:-1}" != "0" ]; then
+            exec sh "$ROOT/tools/macos/launcher.sh"
+        fi
+        ;;
+esac
+
 usage() {
     cat <<'EOF'
 MacBox GDK macOS CLI
 
 Usage:
-  ./macbox.sh                                  Auto-detect Mac RAM & launch last title (or pick .exe)
+  ./macbox.sh                                  Open native controller-friendly game settings menu
+  ./macbox.sh menu [title.exe]                 Explicitly open the prelaunch menu
+  ./macbox.sh run [OPTIONS] <title.exe>        Direct CLI launch (no menu)
+  MACBOX_MENU=0 ./macbox.sh                    Previous no-args behavior (no menu)
   ./macbox.sh <title.exe>                      Auto-detect Mac RAM & launch <title.exe>
   ./macbox.sh run [OPTIONS] <title.exe> [-- <title-args>...]
   ./macbox.sh precompile [--jobs N] [--no-paired-waves] <game-dir>
@@ -39,6 +56,7 @@ Display & Upscaling:
                                   resolution; only upscaling and frame generation output grow
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
   --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
+  --mod-menu | --no-mod-menu      Toggle optional ScriptHook VI/Chiev VI DLL loading
   --fps-hud | --no-fps-hud        In-window FPS/RAM HUD at launch; ` toggles it (MACBOX_FPS_HUD)
 
 Memory & Textures:
@@ -168,6 +186,7 @@ ENV_WINDOW=""
 ENV_FULLSCREEN=""
 ENV_RETINA=""
 ENV_FG=""
+ENV_SHVI=""
 ENV_HUD=""
 ENV_MAX_TEX_DIM=""
 ENV_SPILL_SHADERS=""
@@ -379,6 +398,10 @@ while [ $# -gt 0 ]; do
             ENV_RETINA="0"; shift ;;
         --fg)
             ENV_FG="1"; shift ;;
+        --mod-menu)
+            ENV_SHVI="1"; shift ;;
+        --no-mod-menu)
+            ENV_SHVI="0"; shift ;;
         --no-fg)
             ENV_FG="0"; shift ;;
         --fps-hud)
@@ -582,6 +605,7 @@ export_if_set MACBOX_WINDOW_MAX "$ENV_WINDOW"
 export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
+export_if_set MACBOX_SHVI "$ENV_SHVI"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"
 # The Metal bridge reads MACBOX_METAL_FPS_OVERLAY first, then MACBOX_FPS_HUD; ` (left of 1) or fn+F7 toggles it in game.
 export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
