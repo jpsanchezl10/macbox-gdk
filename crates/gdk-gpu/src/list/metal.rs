@@ -3425,16 +3425,18 @@ impl Recording {
                 ), true);
                 continue;
             };
+            let writer_hint = crate::snap::metal_io_writer_hint(tex.handle)
+                .unwrap_or_else(|| "unknown".to_owned());
             let tag = format!("io-{phase}-{role}-s{index}-r{:x}", tex.resource_id);
             let captured = crate::snap::enqueue_metal_io_texture(
                 &mut self.current.stream, &tex, ord, hash, label, tag,
             );
             crate::snap::note_metal_io_binding(format!(
-                "{phase} {role} slot={index} desc_va={at:#x} {descriptor} gpu={gpu:#x} view={view:#x} meta={metadata:#x} stride={stride} slot_root={root:#x} physical_root={:#x} physical_id={:#x} size={}x{} layers={} fmt={} console_fmt={} mip_base={} usage={:#x} evicted={} written_frame={} remake_epoch={} captured={captured}",
+                "{phase} {role} slot={index} desc_va={at:#x} {descriptor} gpu={gpu:#x} view={view:#x} meta={metadata:#x} stride={stride} slot_root={root:#x} physical_root={:#x} physical_id={:#x} size={}x{} layers={} fmt={} console_fmt={} mip_base={} usage={:#x} evicted={} written_frame={} remake_epoch={} recorded_compute_writer={} captured={captured}",
                 tex.handle, tex.resource_id, tex.width, tex.height, tex.depth_or_layers,
                 tex.format, tex.console_format, tex.base_mip, tex.usage, tex.is_evicted(),
                 tex.written.load(Ordering::Acquire),
-                crate::metal::texture::remake_generation(),
+                crate::metal::texture::remake_generation(), writer_hint,
             ), false);
             if captured { self.current.keep.push(tex); }
         }
@@ -3804,6 +3806,16 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
         r.current.stream.fix_bytes(&arg_fixes);
+        if crate::snap::metal_io_tracking() {
+            // The wave planner already resolved static GPU texture writes.
+            // Store recording-order breadcrumbs only; GPU execution order,
+            // bindless writes, render targets and copies remain unknown.
+            crate::snap::note_metal_io_compute_writers(
+                r.pipeline as This,
+                &r.wave.scratch.tex_writes,
+                r.wave.scratch.unk_tex_w || !r.wave_plan,
+            );
+        }
         if p.writes_tex_uavs {
             r.discarded.clear();
         }
