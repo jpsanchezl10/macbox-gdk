@@ -422,6 +422,16 @@ fn wave_plan_enabled() -> bool {
 const WAVE_BUF_CAP: usize = 128;
 const WAVE_TEX_CAP: usize = 128;
 
+/// An explicit barrier can cover only one of a dispatch's buffer/texture
+/// hazard domains. In that case the bridge still needs to emit its implicit
+/// compute memory barrier for the uncovered domain. Suppressing it merely
+/// because *some* explicit barrier was emitted loses visibility across
+/// compute dispatches that use both buffers and textures.
+#[inline]
+fn compute_wave_may_skip_implicit_barrier(was_active: bool, conflict: u8, emitted_scope: u8) -> bool {
+    was_active && (conflict == 0 || (conflict & !emitted_scope) == 0)
+}
+
 #[derive(Default)]
 struct DispatchAccess {
     buf_reads: Vec<(u64, u64)>,
@@ -1817,7 +1827,7 @@ impl Recording {
             self.wave.pending_barrier_flags = 0;
             self.wave.pending_barrier_typed = false;
         }
-        if was_active && (conflict == 0 || emit_scope != 0) {
+        if compute_wave_may_skip_implicit_barrier(was_active, conflict, emit_scope) {
             hflags |= crate::metal::Stream::DISPATCH_NO_IMP_BARRIER_BIT;
         }
         let acc = std::mem::take(&mut self.wave.scratch);
@@ -6152,6 +6162,23 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 mod tests {
     use super::*;
     use super::super::CopyLocation;
+
+    #[test]
+    fn compute_wave_must_preserve_implicit_barrier_for_uncovered_hazard_domain() {
+        // A texture-only barrier cannot also satisfy a conflicting buffer
+        // dependency, and vice versa. Both domains must be covered before
+        // suppressing the bridge's implicit compute cache barrier.
+        assert!(!compute_wave_may_skip_implicit_barrier(true, 3, 1));
+        assert!(!compute_wave_may_skip_implicit_barrier(true, 3, 2));
+        assert!(!compute_wave_may_skip_implicit_barrier(true, 3, 0));
+        assert!(!compute_wave_may_skip_implicit_barrier(true, 1, 0));
+        assert!(compute_wave_may_skip_implicit_barrier(true, 3, 3));
+        assert!(compute_wave_may_skip_implicit_barrier(true, 1, 1));
+        assert!(compute_wave_may_skip_implicit_barrier(true, 2, 2));
+        assert!(compute_wave_may_skip_implicit_barrier(true, 0, 0));
+        assert!(!compute_wave_may_skip_implicit_barrier(false, 0, 0));
+        assert!(!compute_wave_may_skip_implicit_barrier(false, 3, 3));
+    }
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
 
     /// Every reason an ExecuteIndirect is dropped has its own slot and text,
