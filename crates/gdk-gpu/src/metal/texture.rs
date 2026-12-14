@@ -259,42 +259,33 @@ fn texture_shard(memory: usize) -> &'static RwLock<Option<TextureShardMap>> {
     &TEXTURES[(memory >> 16) & (TEXTURE_SHARDS - 1)]
 }
 
-/// Evicts non-target `MetalTexture`s at `memory` from `TEXTURES` when no live
-/// title `Resource` or placed texture remains at that address. Any live
-/// descriptor heap slot or in-flight command buffer keeps its `Arc<MetalTexture>`
-/// alive until overwritten or finished, and `Drop` defers Metal handle release
-/// via `memory::bury`.
+/// Retires cached Metal textures at `memory` after the last title resource
+/// and placed view are released. A retired GPU-written target must not be
+/// handed to a new resource that later reuses this virtual address, even if
+/// old descriptor slots still hold it. Their `Arc` references keep the
+/// original Metal object alive until those slots or GPU commands finish.
+///
+/// Lock order is always TEXTURES shard -> BY_MEMORY, as in `texture_of`.
+/// Taking the locks together prevents a concurrent insertion from being
+/// removed by an earlier retirement's stale secondary-index snapshot.
 pub(crate) fn forget_at(memory: u64) {
-    let keys = {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.as_mut().and_then(|m| m.remove(&(memory as usize)))
-    };
-    let Some(keys) = keys else {
-        return;
-    };
-    let mut kept = Vec::new();
     let mut evicted = Vec::new();
     {
         let mut map = texture_shard(memory as usize).write().unwrap_or_else(|e| e.into_inner());
+        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(keys) = by.as_mut().and_then(|m| m.remove(&(memory as usize))) else {
+            return;
+        };
         if let Some(m) = map.as_mut() {
             for k in keys {
-                if m.get(&k).is_some_and(|t| t.target && t.live_slots.load(Ordering::Acquire) > 0) {
-                    kept.push(k);
-                } else if let Some(t) = m.remove(&k) {
+                if let Some(t) = m.remove(&k) {
                     t.evicted.store(true, Ordering::Release);
                     evicted.push(t);
                 }
             }
         }
     }
-    if !kept.is_empty() {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.get_or_insert_with(HashMap::default).entry(memory as usize).or_default().extend(kept);
-    }
-    let mut evicted_b = 0u64;
-    for t in &evicted {
-        evicted_b = evicted_b.saturating_add(t.est_bytes);
-    }
+    let evicted_b = evicted.iter().fold(0u64, |sum, t| sum.saturating_add(t.est_bytes));
     if evicted_b > 0 {
         TOTAL_TEX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(evicted_b))).ok();
     }
@@ -770,7 +761,9 @@ pub(crate) fn evict_unused(frame: u64) {
                 for &(_, k, mem) in &to_evict[i..j] {
                     let ok = m.get(&k).is_some_and(|t| {
                         let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
-                        t.target && (age >= if pressure { 120 } else { 240 })
+                        t.target
+                            && t.live_slots.load(Ordering::Acquire) == 0
+                            && (age >= if pressure { 120 } else { 240 })
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
