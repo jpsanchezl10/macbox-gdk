@@ -574,6 +574,25 @@ if [ "$DEBUG_CAPTURE" -eq 1 ]; then
     [ -n "$ENV_LOG" ] || ENV_LOG=info
     if [ "$DRY_RUN" -eq 0 ]; then
         mkdir -p "$DEBUG_BUNDLE"
+
+        # The capture helper needs a deterministic launch-time record of
+        # whether MFX boundary capture was requested. The runtime may never
+        # print its optional tracing startup line, or its log can be delayed.
+        # Record the setting independently of shader compilation/log levels.
+        case "$(printf '%s' "${MACBOX_SNAP_MFX:-0}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on) MFX_CAPTURE_ARMED=true ;;
+            *) MFX_CAPTURE_ARMED=false ;;
+        esac
+        case "$(printf '%s' "${MACBOX_SNAP_SCREEN_ONLY:-0}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on) SCREEN_ONLY_ARMED=true ;;
+            *) SCREEN_ONLY_ARMED=false ;;
+        esac
+        {
+            printf 'capture_version=1\n'
+            printf 'mfx_boundary=%s\n' "$MFX_CAPTURE_ARMED"
+            printf 'screen_only=%s\n' "$SCREEN_ONLY_ARMED"
+            printf 'launcher_pid=%s\n' "$"
+        } > "$DEBUG_BUNDLE/capture.meta"
         {
             printf 'MacBox automatic graphics-debug session\n'
             printf 'Created: %s\n' "$(date)"
@@ -582,6 +601,8 @@ if [ "$DEBUG_CAPTURE" -eq 1 ]; then
                 "$MACBOX_SNAP_AUTO_EVERY" "$MACBOX_SNAP_AUTO_AFTER" "$MACBOX_SNAP_AUTO_MAX"
             printf 'Matched shader passes: %s\n' "$MACBOX_SNAP_PIPES"
             printf 'Capture trace: %s\n' "$MACBOX_SNAP_TRACE"
+            printf 'MFX boundary requested: %s\n' "$MFX_CAPTURE_ARMED"
+            printf 'Capture session metadata: capture.meta (generated before title launch)\n'
             printf 'session.log contains runtime diagnostics; metal-snap-* folders contain GPU snapshots.\n'
             printf 'No gameplay video or full-frame replay is recorded by this option.\n'
             printf 'Logs and captures may contain game content or local paths; review before sharing.\n'
