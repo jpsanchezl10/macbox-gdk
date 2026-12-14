@@ -1103,6 +1103,12 @@ mod tests {
         assert_eq!(t.blend[1], blend_word(false, [1, 0, 0], [1, 0, 0], 15),
             "independent targets must not inherit another target's alpha blend");
         assert_eq!((r.cull, r.winding, r.clip), (2, 1, 1));
+        let evidence = CaptureRenderState::from_parts(&t, &DepthArgs::default(), &r);
+        assert_eq!(evidence.samples, 4);
+        assert!(evidence.alpha_to_coverage);
+        assert_eq!(evidence.blend[0], t.blend[0]);
+        assert_eq!(evidence.blend[1], t.blend[1]);
+        assert_eq!((evidence.cull, evidence.winding, evidence.clip), (2, 1, 1));
     }
 
     #[test]
