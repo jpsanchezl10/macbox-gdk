@@ -1708,6 +1708,15 @@ static UNTRACKED_REBINDS: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_RETRY_BATCHES: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_RETRY_SUBS: AtomicU64 = AtomicU64::new(0);
 static MIP_RECREATIONS: AtomicU64 = AtomicU64::new(0);
+/// Advances on *every* physical Metal texture replacement, including an
+/// unchanged descriptor whose CPU memory later gains finer mip pages.
+/// Descriptor heaps must reconsider their old pinned views when this changes,
+/// not just when the source wrap epoch changes.
+static REMAKE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn remake_generation() -> u64 {
+    REMAKE_GENERATION.load(Ordering::Acquire)
+}
 
 /// Cheap counters sampled by the opt-in GPU snapshot writer. No raw title
 /// pointers, pixels or captured memory are stored here.
@@ -2663,6 +2672,11 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
             })
             .ok();
         old.evicted.store(true, Ordering::Release);
+        // Old descriptor slots may still pin this exact Arc. Signal them to
+        // rebuild from the canonical texture cache before subsequent draws.
+        // Do not traverse descriptor heaps while holding the texture shard:
+        // heap sync acquires its own stripe lock before texture_of.
+        REMAKE_GENERATION.fetch_add(1, Ordering::AcqRel);
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
         if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
             tracing::warn!(
