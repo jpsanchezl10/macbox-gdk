@@ -6144,7 +6144,10 @@ mod tests {
         append_remake_event(&mut q, "before".to_owned(), 0);
         assert!(q.is_empty());
         for i in 0..5 { append_remake_event(&mut q, i.to_string(), 3); }
-        assert_eq!(q.into_iter().collect::<Vec<_>>(), ["2", "3", "4"]);
+        assert_eq!(
+            q.into_iter().collect::<Vec<_>>(),
+            vec!["2".to_owned(), "3".to_owned(), "4".to_owned()]
+        );
     }
 
     #[test]

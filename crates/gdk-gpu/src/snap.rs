@@ -1213,7 +1213,6 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
             sh.pipe_label
         );
     }
-    let m_opt = crate::metal::metal();
     for (name, w, h, slices, pix_fmt, pitch, slice_bytes, buf_h, cpu, is_present) in late_downloads {
         let total = slice_bytes * slices as usize;
         if late_readback_complete {
@@ -1224,14 +1223,14 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         } else {
             let _ = writeln!(summary, "tex {name}: READBACK_INCOMPLETE");
         }
-        if let Some(m) = m_opt {
-            if late_readback_complete {
-                m.release(buf_h);
-            } else {
-                // A timed-out serial may still be writing this buffer.
-                // Retaining bounded diagnostic memory is safer than a UAF.
-                tracing::warn!(handle = buf_h, "MACBOX_SNAP: retaining incomplete late GPU readback");
-            }
+        if late_readback_complete {
+            // The worker only queues deferred frees. Backend release remains
+            // on the Present thread through tick_metal_deferred_free.
+            defer_metal_free(frame.saturating_add(8), buf_h);
+        } else {
+            // A timed-out serial may still be writing this buffer.
+            // Retaining bounded diagnostic memory is safer than a UAF.
+            tracing::warn!(handle = buf_h, "MACBOX_SNAP: retaining incomplete late GPU readback");
         }
     }
 
