@@ -41,27 +41,32 @@ live_session() {
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
 }
 describe_session() {
-  local candidate="$1" state="unverified (legacy)" active="stopped"
+  local candidate="$1" state="unverified (legacy)" active="launcher PID absent; game unknown"
   if armed "$candidate"; then state="MFX requested"; fi
   if disabled "$candidate"; then state="MFX disabled"; fi
-  if live_session "$candidate"; then active="running"; fi
+  if live_session "$candidate"; then active="launcher PID running"; fi
   printf '  %s [%s; %s]\n' "$candidate" "$state" "$active"
 }
 shopt -s nullglob
-verified=""
-unverified=""
+# This session PID is the launch shell PID, NOT guaranteed to be the Wine
+# game PID. It can exit while the game keeps running. Only a responsive
+# go/done capture handshake establishes that the snapshot collector is alive.
+verified_live=""
+verified_latest=""
+legacy_live=""
+legacy_latest=""
 seen=0
+# Timestamped names sort from oldest to newest.
 for candidate in "$ROOT"/session-*; do
   [[ -d "$candidate" ]] || continue
   [[ -f "$candidate/README.txt" || -f "$candidate/session.log" || -f "$candidate/capture.meta" ]] || continue
   seen=$((seen + 1))
-  if live_session "$candidate"; then
-    if armed "$candidate"; then
-      verified="$candidate"
-    elif ! disabled "$candidate"; then
-      # Pre-fix sessions had no manifest; accept a live one with a warning.
-      unverified="$candidate"
-    fi
+  if armed "$candidate"; then
+    verified_latest="$candidate"
+    if live_session "$candidate"; then verified_live="$candidate"; fi
+  elif ! disabled "$candidate"; then
+    legacy_latest="$candidate"
+    if live_session "$candidate"; then legacy_live="$candidate"; fi
   fi
 done
 
@@ -79,9 +84,12 @@ if [[ "$MODE" == "--list" ]]; then
   exit 0
 fi
 
-if [[ -z "$DIR" ]]; then DIR="${verified:-$unverified}"; fi
+if [[ -z "$DIR" ]]; then
+  # Prefer MFX-enabled sessions; a live launcher is helpful but not required.
+  DIR="${verified_live:-${verified_latest:-${legacy_live:-$legacy_latest}}}"
+fi
 if [[ -z "$DIR" || ! -d "$DIR" ]]; then
-  echo "No live MetalFX graphics-debug session found in $ROOT." >&2
+  echo "No suitable MetalFX graphics-debug session found in $ROOT." >&2
   echo "Run 'bash tools/macos/capture-upscale.sh --list' to inspect sessions." >&2
   echo "Launch with MACBOX_SNAP_MFX=1 and ./macbox.sh --gpu-debug." >&2
   echo "For a custom directory, set MACBOX_CAPTURE_SESSION=/exact/session/path." >&2
@@ -97,7 +105,8 @@ if ! armed "$DIR"; then
   echo "Attempting a trigger; a completed snapshot will confirm whether the MFX boundary was captured." >&2
 fi
 if ! live_session "$DIR"; then
-  echo "WARNING: launch process not found; snapshot may time out if the game exited." >&2
+  echo "NOTICE: launcher PID is absent; the Wine game may still be running." >&2
+  echo "Attempting the capture handshake to check whether the collector responds." >&2
 fi
 echo "Using session: $DIR"
 if [[ "$MODE" == "--probe" ]]; then exit 0; fi
