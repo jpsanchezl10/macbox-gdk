@@ -224,10 +224,16 @@ normal graphics-debug directory, use
 New sessions report whether MFX was requested from the launch flags; a
 requested capture does not guarantee an actual MFX dispatch occurs.
 
-The helper selects a live MFX-armed session by **log modification time**
-rather than blindly choosing the newest session directory; use
-`MACBOX_CAPTURE_SESSION=/exact/path/to/session` only if auto-selection
-cannot identify it.
+The session directory's PID identifies the **launch shell**, which may
+exit before the Wine game does. A missing launcher PID is **not proof that
+the game or GPU snapshot collector has stopped**. The helper first prefers
+an MFX-armed session with a live launcher PID, then the most recent
+MFX-armed session even if the launcher is gone; it attempts the actual
+`go` / `done` capture handshake to establish whether the game is still
+rendering. Sessions without launch-time metadata are lower-priority
+fallbacks. The `--list` output says "launcher PID absent; game unknown",
+not "stopped", for this reason. To target a specific session, use
+`MACBOX_CAPTURE_SESSION=/exact/path/to/session`.
 
 This broad shader capture is expensive and bounded. The snapshot
 reserves six inline readback slots for MFX color/depth/motion/exposure/
