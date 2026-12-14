@@ -2704,9 +2704,13 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) ->
             old.live_slots.load(Ordering::Acquire),
         ).then_some(PendingPreservation { old: old.clone(), new: t.clone(), plan })
     });
-    if preserve.is_some() {
-        // Do not upload stale title memory over the GPU-to-GPU copy.
+    if let Some(source) = preserve.as_ref() {
+        // Do not upload stale title memory over the GPU-to-GPU copy. A
+        // formerly CPU-fed allocation that became GPU-writable must also
+        // relinquish follow-mip tracking before inheriting GPU-only contents.
+        follow_gpu_written(&t);
         t.gpu_written.store(true, Ordering::Release);
+        t.written.store(source.old.written.load(Ordering::Acquire), Ordering::Release);
         t.tried.store(true, Ordering::Release);
         t.preserve_pending.store(true, Ordering::Release);
     }
