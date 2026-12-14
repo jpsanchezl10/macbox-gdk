@@ -640,6 +640,8 @@ struct SnapState {
     scene_roi_seen: usize,
     scene_roi_captured: usize,
     scene_roi_failed: usize,
+    scene_roi_first_pass_seen: bool,
+    scene_roi_pre_captured: usize,
     scene_roi_candidate_events: usize,
     scene_roi_notes: Vec<String>,
     scene_roi_candidate_notes: Vec<String>,
@@ -965,6 +967,28 @@ pub(crate) fn note_scene_color_candidate(
     }
 }
 
+/// Observe the earliest matching render pass seen by this capture. A GPU
+/// readback *before* the pass is meaningful only for MTLLoadActionLoad (0).
+/// Clear (1) and DontCare (2) explicitly invalidate pre-pass contents.
+pub(crate) fn claim_scene_color_first_pass_load(
+    tex: &Arc<MetalTexture>,
+    load: u8,
+    store: u8,
+) -> bool {
+    if !scene_roi_tracking() { return false; }
+    let is_known = last_mfx_scene_color().lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|old| old.handle == tex.handle && old.resource_id == tex.resource_id);
+    if !is_known { return false; }
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if g.scene_roi_first_pass_seen { return false; }
+    g.scene_roi_first_pass_seen = true;
+    g.scene_roi_candidate_notes.push(format!(
+        "first_seen_scene_color_pass physical_id={:#x} attachment_load={} attachment_store={} prepass_valid={}",
+        tex.resource_id, load, store, load == 0,
+    ));
+    load == 0
+}
+
 fn scene_roi_evidence_complete(required: bool, captured: usize, failed: usize) -> bool {
     !required || (captured > 0 && failed == 0)
 }
@@ -1047,9 +1071,11 @@ pub(crate) fn enqueue_scene_color_writer_roi(
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     let ord = g.next_ord;
     g.next_ord += 1;
+    if kind == "before_first_render_pass" { g.scene_roi_pre_captured += 1; }
     g.calls.push(CallEntry {
         ord, pipe_hash, pipe_label: label.to_owned(),
-        kind_tag: "scene_roi_writer", work: 1, render: None,
+        kind_tag: if kind == "before_first_render_pass" { "scene_roi_prepass" } else { "scene_roi_writer" },
+        work: 1, render: None,
     });
     if g.scene_roi_notes.len() < 32 {
         g.scene_roi_notes.push(format!(
@@ -1396,8 +1422,9 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
     }
     if cfg.scene_roi {
         let _ = writeln!(summary, "=== COMPLETED SCENE-COLOR WRITER ROI (suspect left, control right) ===");
-        let _ = writeln!(summary, "scene_roi seen={} captured={} failed={} candidate_requests={} start={} max={} recording_order_only=true exact_prior_mfx_physical_identity=true",
+        let _ = writeln!(summary, "scene_roi seen={} captured={} failed={} first_pass_seen={} prepass_captured={} candidate_requests={} start={} max={} recording_order_only=true exact_prior_mfx_physical_identity=true",
             taken.scene_roi_seen, taken.scene_roi_captured, taken.scene_roi_failed,
+            taken.scene_roi_first_pass_seen, taken.scene_roi_pre_captured,
             taken.scene_roi_candidate_events, cfg.scene_roi_start, cfg.scene_roi_max);
         for note in &taken.scene_roi_notes { let _ = writeln!(summary, "scene_roi {note}"); }
         for note in &taken.scene_roi_candidate_notes { let _ = writeln!(summary, "scene_roi {note}"); }
