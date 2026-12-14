@@ -3810,10 +3810,15 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             // The wave planner already resolved static GPU texture writes.
             // Store recording-order breadcrumbs only; GPU execution order,
             // bindless writes, render targets and copies remain unknown.
+            let handles: &[crate::metal::Handle] = if r.wave_plan {
+                &r.wave.scratch.tex_writes
+            } else {
+                &[]
+            };
             crate::snap::note_metal_io_compute_writers(
                 r.pipeline as This,
-                &r.wave.scratch.tex_writes,
-                r.wave.scratch.unk_tex_w || !r.wave_plan,
+                handles,
+                !r.wave_plan || r.wave.scratch.unk_tex_w,
             );
         }
         if p.writes_tex_uavs {
