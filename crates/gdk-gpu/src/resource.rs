@@ -3266,6 +3266,42 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn gpu_content_replacement_requires_no_live_overlapping_texture_alias() {
+        let first = test_texture(128, 128, 28, 1);
+        let (address, desc) = texture_memory(first).expect("registered resource");
+        let addr = address as usize;
+        let len = title_bytes(&desc).expect("known console footprint");
+        assert!(sole_texture_owner(addr, len, first as usize),
+            "one live texture at this memory can own its GPU contents");
+        assert!(!sole_texture_owner(addr, len, 0),
+            "unidentified owner cannot authorize GPU-to-GPU migration");
+
+        let mut alias = std::ptr::null();
+        let hr = create_at_address(
+            std::ptr::null(), addr as u64, &desc, 0, std::ptr::null(),
+            &RESOURCE_IIDS[0], &mut alias,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!sole_texture_owner(addr, len, first as usize),
+            "a second live placed texture need not have been used by Metal to forbid copying");
+        crate::object::release_ref(alias);
+        assert!(sole_texture_owner(addr, len, first as usize),
+            "removing the alias restores the uniqueness check");
+
+        let mut overlap = std::ptr::null();
+        let hr = create_at_address(
+            std::ptr::null(), addr as u64 + 4096, &desc, 0, std::ptr::null(),
+            &RESOURCE_IIDS[0], &mut overlap,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!sole_texture_owner(addr, len, first as usize),
+            "a texture whose start differs but footprint overlaps must also forbid copying");
+        crate::object::release_ref(overlap);
+        crate::object::release_ref(first);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_null_view_has_no_alias_source() {
         assert_eq!(alias_source(std::ptr::null()), None);
     }
