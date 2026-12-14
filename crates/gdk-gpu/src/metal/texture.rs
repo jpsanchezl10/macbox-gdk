@@ -5663,6 +5663,22 @@ mod tests {
             queue.push(PendingPreservation { old: old.clone(), new: new.clone(), plan });
             HAS_PENDING_PRESERVATIONS.store(true, Ordering::Release);
         }
+        // Seed the old private RT using the established Metal upload encoder,
+        // enqueue migration behind it, then read back the new private RT.
+        // No CPU wait is inserted between the three GPU commands.
+        const PITCH: usize = 128 * 4;
+        const BYTES: usize = PITCH * 128;
+        let metal = super::super::metal().unwrap();
+        let seed = metal.new_buffer(BYTES).expect("seed buffer");
+        let readback = metal.new_buffer(BYTES).expect("readback buffer");
+        let expected: Vec<u8> = (0..BYTES).map(|i| ((i * 37 + 11) & 255) as u8).collect();
+        // SAFETY: new_buffer returned a CPU-mapped shared buffer of BYTES.
+        unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), seed.cpu as *mut u8, BYTES); }
+        let mut upload = Stream::default();
+        upload.upload(seed.handle, 0, PITCH as u64, BYTES as u64, old.handle, 0, 0,
+            [0, 0, 0], [128, 128, 1]);
+        let first_serial = metal.submit(&mut upload).expect("submit old GPU-content write");
+
         let mut stream = Stream::default();
         let keeper = emit_pending_preservations(&mut stream).expect("scheduled copy");
         assert_eq!(stream.words()[0] & 0xffff, super::super::stream::Kind::CopyTexture as u64);
@@ -5670,6 +5686,20 @@ mod tests {
         assert!(Arc::strong_count(&old) > refs.0 && Arc::strong_count(&new) > refs.1,
             "source and replacement must both remain alive through the submission");
         assert!(preservation_pending(&new), "descriptor must stay GPU-late until completion");
+        let copy_serial = metal.submit(&mut stream).expect("submit content-preserving remake");
+        assert!(copy_serial >= first_serial);
+        let mut download = Stream::default();
+        download.download(new.handle, 0, 0, [0, 0, 0], [128, 128, 1],
+            readback.handle, 0, PITCH as u64, BYTES as u64);
+        let last_serial = metal.submit(&mut download).expect("submit replacement readback");
+        assert!(metal.wait(last_serial, std::time::Duration::from_secs(5)) >= last_serial,
+            "in-flight GPU write, migration and readback must complete in that order");
+        // SAFETY: the readback is CPU-visible and all preceding GPU work completed.
+        let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES) };
+        assert_eq!(actual, expected.as_slice(),
+            "compatible physical remake must preserve every previously GPU-written texel");
+        metal.release(seed.handle);
+        metal.release(readback.handle);
         keeper.complete_preservations();
         assert!(!preservation_pending(&new), "only GPU completion releases the descriptor gate");
         drop(keeper);
