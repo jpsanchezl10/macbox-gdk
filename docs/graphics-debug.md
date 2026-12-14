@@ -108,8 +108,7 @@ MACBOX_SNAP_MFX=1 MACBOX_SNAP_AUTO_EVERY=0 \
 readbacks and raw HDR snapshots are expensive. It captures at most **one**
 upscale dispatch during a triggered frame, independently of
 `MACBOX_SNAP_PIPES`. `MACBOX_SNAP_AUTO_EVERY=0` disables automatic
-snapshots for this targeted test; ordinary `--gpu-debug` behavior is
-unchanged.
+snapshots for this targeted test; new `--gpu-debug` launches also default to manual capture only (`AUTO_EVERY=0`).
 
 While the artifacts are on screen, run this **single command** in a
 second Terminal; it selects the correct session, triggers a capture and
@@ -249,7 +248,7 @@ readbacks after a known pass boundary when determining the cause.
 
 When the pre-upscale color already contains the 128-pixel tile artifacts,
 the next step is to capture screen-sized rendering outputs without wasting
-the 160 texture slots on unrelated small or 3D UAVs:
+the bounded inline texture slots (48 by default; 160 absolute maximum) on unrelated small or 3D UAVs:
 
 ```sh
 cd ~/macbox-gdk
@@ -275,3 +274,85 @@ not by the assumption that they all represent a single instant.
 Reproduce the corruption while the game is running, then trigger using
 `bash tools/macos/capture-upscale.sh` in a second Terminal. Upload the ZIP.
 These flags are for this investigation, not recommended normal-play settings.
+
+
+## Diagnostic pass census and bounded late-pass capture (2026-12-13)
+
+These source changes do **not** repair the texture artifact. They allow the
+developer to identify the first actually corrupted color-producing pass before
+changing texture aliasing, barriers, or GPU storage semantics. All switches
+below apply only to a graphics-debug launch. Automatic snapshots now default
+to off, preventing unexpected capture stalls during normal testing.
+
+### 1. Record a low-impact census of compute and pixel passes
+
+```sh
+cd ~/macbox-gdk
+git pull --ff-only origin fix/gfx-correctness-20261213
+MACBOX_SNAP_MFX=1 MACBOX_SNAP_CENSUS_ONLY=1 \
+MACBOX_SNAP_SHADOWS=0 MACBOX_SNAP_TRACE=none \
+MACBOX_SNAP_PIPES='cs:,ps:' MACBOX_SNAP_AUTO_EVERY=0 \
+  ./macbox.sh --gpu-debug --fg --stats 2 --log info
+```
+
+While the visible corruption is present, use another terminal:
+
+```sh
+cd ~/macbox-gdk
+bash tools/macos/capture-upscale.sh
+```
+
+In the resulting `summary.txt`, `=== MATCHED CALLS ===` enumerates
+matching shader calls with their **recording** ordinal and shader identity.
+`capture_mode=census_only` means ordinary shader-pass GPU textures were
+deliberately not read back; `capture_status=partial` is expected. MFX
+input/output evidence is still attempted when requested. Census ordinals
+are not guaranteed GPU submission order and may change across launches.
+
+### 2. Capture the relevant late-pass window
+
+Relauch the same problem scene after selecting a modest matching ordinal
+window based on the census; the example ordinals below are illustrative,
+not predetermined values for any game:
+
+```sh
+MACBOX_SNAP_MFX=1 MACBOX_SNAP_CENSUS_ONLY=0 \
+MACBOX_SNAP_PIPES='cs:,ps:' MACBOX_SNAP_SCREEN_ONLY=1 \
+MACBOX_SNAP_SHADOWS=0 MACBOX_SNAP_TRACE=none \
+MACBOX_SNAP_CALL_START=100 MACBOX_SNAP_CALL_END=140 \
+MACBOX_SNAP_MAX_TEX=48 MACBOX_SNAP_MAX_MIB=192 \
+MACBOX_SNAP_AUTO_EVERY=0 \
+  ./macbox.sh --gpu-debug --fg --stats 2 --log info
+```
+
+Trigger using `bash tools/macos/capture-upscale.sh`. Examine
+`pass-*.png` alongside `mfx-color-before`, and correlate
+`pass_ord`, shader hash, source physical resource ID, mip, format and
+the bounded `RECENT TEXTURE PHYSICAL REMAKES` ledger. Refine the
+ordinal range if the first suspect stage is not included. The MFX
+boundary has reserved headroom independent of the ordinary shader range.
+
+The summary reports `capture_status=complete|partial`,
+`capture_skipped` reasons, MFX missing inputs, late-readback failures,
+and decode/write failures. **Complete only means the selected capture
+window and requested evidence were collected without detected omissions**;
+it does not prove that other unselected passes are correct. Partial or
+census-only evidence must not be interpreted as clean input/output.
+A missing renderer or late readback still requires investigation.
+
+Captured GPU work is synchronously submitted and waited as needed.
+PNG encoding and filesystem output run off the presentation path, but a
+capture can still visibly stall the game. No GPU-pass capture should
+be considered proof of a fault until its output is compared with the
+prior **completed** pass; an intermediate unfinished render target can
+legitimately be incomplete.
+
+### Still unresolved
+
+GPU-written texture content preservation versus placed-resource alias
+invalidation, per-resource descriptor synchronization, streaming/detiling
+integrity, and original scene correctness all require further source and
+in-game evidence. Do not automatically copy the old Metal allocation
+into a new aliased resource merely because it shares a memory address.
+The owner must confirm the artifact disappears, with MetalFX on and off,
+before the rendering issue can be marked fixed.
