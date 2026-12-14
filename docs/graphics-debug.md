@@ -377,7 +377,7 @@ git switch fix/gfx-correctness-20261213
 git pull --ff-only origin fix/gfx-correctness-20261213
 MACBOX_SNAP_IO_PIPE=CS_SceneColorTemporalResolveDualOutputDOFAware \
 MACBOX_SNAP_IO_MAX_TEX=10 MACBOX_SNAP_IO_MAX_MIB=32 \
-MACBOX_SNAP_MFX=1 MACBOX_SNAP_SCREEN_ONLY=1 \
+MACBOX_SNAP_PIPES=io_probe_only MACBOX_SNAP_MFX=1 MACBOX_SNAP_SCREEN_ONLY=1 \
 MACBOX_SNAP_SHADOWS=0 MACBOX_SNAP_TRACE=none \
 MACBOX_SNAP_AUTO_EVERY=0 \
   ./macbox.sh --gpu-debug --fg --stats 2 --log info
@@ -409,9 +409,10 @@ compute writes only**, not proof of GPU execution order or the actual last
 writer. Render passes, clears, copies, uploads and dynamic descriptor writes
 are not yet covered by those hints.
 
-The existing `MACBOX_SNAP_PIPES` filter is intentionally left empty here so
-ordinary shader-pass snapshots do not consume the IO budget. The targeted
-probe is independently armed by `MACBOX_SNAP_IO_PIPE`. Its readbacks are
+`MACBOX_SNAP_PIPES=io_probe_only` deliberately matches no ordinary shader
+passes. The launcher otherwise defaults this to `cs:`, which would capture
+extra textures and exhaust the budget. The targeted probe is independently
+armed by `MACBOX_SNAP_IO_PIPE`. Its readbacks are
 exempt from `MACBOX_SNAP_SCREEN_ONLY`: smaller material/history textures
 might be the source of the defect.
 
