@@ -642,6 +642,7 @@ struct SnapState {
     scene_roi_failed: usize,
     scene_roi_candidate_events: usize,
     scene_roi_notes: Vec<String>,
+    scene_roi_candidate_notes: Vec<String>,
     metal_reserved_slots: usize,
     metal_reserved_bytes: usize,
     metal_skips: std::collections::BTreeMap<&'static str, usize>,
@@ -952,8 +953,8 @@ pub(crate) fn note_scene_color_candidate(
     if !is_known { return; }
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     g.scene_roi_candidate_events += 1;
-    if g.scene_roi_notes.len() < 64 {
-        g.scene_roi_notes.push(format!(
+    if g.scene_roi_candidate_notes.len() < 32 {
+        g.scene_roi_candidate_notes.push(format!(
             "candidate_request_only kind={kind} physical_id={:#x} {}",
             tex.resource_id, details()
         ));
@@ -1395,6 +1396,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
             taken.scene_roi_seen, taken.scene_roi_captured, taken.scene_roi_failed,
             taken.scene_roi_candidate_events, cfg.scene_roi_start, cfg.scene_roi_max);
         for note in &taken.scene_roi_notes { let _ = writeln!(summary, "scene_roi {note}"); }
+        for note in &taken.scene_roi_candidate_notes { let _ = writeln!(summary, "scene_roi {note}"); }
         if taken.scene_roi_captured == 0 {
             let _ = writeln!(summary, "scene_roi_no_evidence: prior MetalFX target absent, changed, or not a completed matching RTV/static UAV writer");
         }
