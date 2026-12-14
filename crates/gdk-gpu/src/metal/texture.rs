@@ -2700,8 +2700,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) ->
         // The cache only records *observed* aliases. Check the live resource
         // registry too: an unbound placed texture might already overlap the
         // same console bytes and must never inherit stale GPU-only pixels.
-        let uniquely_placed = crate::resource::title_bytes(desc)
-            .is_some_and(|size| crate::resource::sole_texture_owner(memory, size, owner));
+        let uniquely_placed = crate::resource::sole_texture_owner(memory, desc, owner);
         (uniquely_placed && preservation_safe(
             old.logical_owner.load(Ordering::Acquire), owner,
             old.gpu_written.load(Ordering::Acquire), old.written.load(Ordering::Acquire),
