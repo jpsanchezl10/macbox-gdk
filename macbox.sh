@@ -57,6 +57,7 @@ Display & Upscaling:
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
   --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
   --mod-menu | --no-mod-menu      Toggle optional ScriptHook VI/Chiev VI DLL loading
+  --title-relaunch | --no-title-relaunch   Allow/deny game-requested process restarts
   --fps-hud | --no-fps-hud        In-window FPS/RAM HUD at launch; ` toggles it (MACBOX_FPS_HUD)
 
 Memory & Textures:
@@ -187,6 +188,7 @@ ENV_FULLSCREEN=""
 ENV_RETINA=""
 ENV_FG=""
 ENV_SHVI=""
+ENV_TITLE_RELAUNCH=""
 ENV_HUD=""
 ENV_MAX_TEX_DIM=""
 ENV_SPILL_SHADERS=""
@@ -402,6 +404,10 @@ while [ $# -gt 0 ]; do
             ENV_SHVI="1"; shift ;;
         --no-mod-menu)
             ENV_SHVI="0"; shift ;;
+        --title-relaunch)
+            ENV_TITLE_RELAUNCH="1"; shift ;;
+        --no-title-relaunch)
+            ENV_TITLE_RELAUNCH="0"; shift ;;
         --no-fg)
             ENV_FG="0"; shift ;;
         --fps-hud)
@@ -606,6 +612,7 @@ export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
 export_if_set MACBOX_SHVI "$ENV_SHVI"
+export_if_set MACBOX_TITLE_RELAUNCH "$ENV_TITLE_RELAUNCH"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"
 # The Metal bridge reads MACBOX_METAL_FPS_OVERLAY first, then MACBOX_FPS_HUD; ` (left of 1) or fn+F7 toggles it in game.
 export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
