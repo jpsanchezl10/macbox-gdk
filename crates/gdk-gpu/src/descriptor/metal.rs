@@ -2003,7 +2003,7 @@ impl MetalHeap {
         // A replacement descriptor must not be visible to the GPU until its
         // ordered content-copy prelude has completed. Keep existing late-slot
         // semantics (including old-Arc retention) rather than adding a CPU wait.
-        late = defer_descriptor_for_preservation(
+        late = Self::defer_descriptor_for_preservation(
             late, stripe.get(&index).is_some_and(|t| crate::metal::texture::preservation_pending(t)),
         );
         self.set_maybe_batched(index, entry, late, old_tex.as_ref(), stripe.get(&index), late_batch);
@@ -2042,11 +2042,11 @@ impl MetalHeap {
     }
 
     #[inline]
-fn defer_descriptor_for_preservation(already_late: bool, migration_pending: bool) -> bool {
-    already_late || migration_pending
-}
+    fn defer_descriptor_for_preservation(already_late: bool, migration_pending: bool) -> bool {
+        already_late || migration_pending
+    }
 
-/// Writes slot `index`'s entry, or has the GPU write it after what was
+    /// Writes slot `index`'s entry, or has the GPU write it after what was
     /// submitted before ([`take_late`]) when it views a copy waiting for an
     /// upload (`late`) or the slot has such an entry still to write: work
     /// already submitted keeps reading the old one, and `old`, the texture
@@ -5248,11 +5248,11 @@ mod tests {
 
     #[test]
     fn replacement_descriptor_is_never_published_before_its_gpu_copy() {
-        assert!(defer_descriptor_for_preservation(false, true),
+        assert!(MetalHeap::defer_descriptor_for_preservation(false, true),
             "the new physical resource ID must wait for the old texture's GPU copy");
-        assert!(defer_descriptor_for_preservation(true, false),
+        assert!(MetalHeap::defer_descriptor_for_preservation(true, false),
             "existing upload-late guarantees must be preserved");
-        assert!(!defer_descriptor_for_preservation(false, false),
+        assert!(!MetalHeap::defer_descriptor_for_preservation(false, false),
             "ordinary stable descriptors retain their zero-overhead fast path");
         let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
             println!("SKIPPED replacement_descriptor_is_never_published_before_its_gpu_copy: no Metal bridge");
@@ -5261,7 +5261,7 @@ mod tests {
         let old = Entry { gpu: 1, view: 2, metadata: 3 };
         let new = Entry { gpu: 10, view: 20, metadata: 30 };
         h.set(4, old, false, None, None);
-        h.set(4, new, defer_descriptor_for_preservation(false, true), None, None);
+        h.set(4, new, MetalHeap::defer_descriptor_for_preservation(false, true), None, None);
         // SAFETY: slot 4 lies inside the heap's allocated entries.
         assert_eq!(unsafe { h.entries.add(4).read() }, old,
             "in-flight GPU consumers must continue seeing the previous descriptor");
