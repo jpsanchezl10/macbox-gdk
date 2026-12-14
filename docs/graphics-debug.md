@@ -171,3 +171,49 @@ history, frame generation, or shader behavior.
 
 Raw captures may include proprietary scene data; review before sharing
 and keep them out of Git.
+
+
+## Tracing tile-aligned corruption before MetalFX
+
+The 2026-12-13 captured frames (5696, 5798, 10313) show tile-aligned
+stale or missing *color* already present in the native MetalFX input.
+The frame 10313 depth image still contains the full character silhouette
+where the color has rectangular cutouts. This places the leading fault
+upstream of temporal scaling, most likely in color rendering, shading,
+post-processing, or resource synchronization; it does not identify a
+specific faulty pass.
+
+For the **next single-frame investigation only**, opt in to all pixel
+and compute shader names along with the pre/post-upscale boundary:
+
+```sh
+cd ~/macbox-gdk
+MACBOX_SNAP_PIPES='PS_,CS_' MACBOX_SNAP_MFX=1 MACBOX_SNAP_AUTO_EVERY=0 \
+  ./macbox.sh --gpu-debug --fg --stats 2 --log info
+```
+
+The stage-label matching also understands `ps:` and `cs:` as aliases
+for Metal labels `pixel:` and `compute:`. Both previously matched no
+shader labels because the literal colon was on the wrong side of the
+shader prefix. `CS_,PS_` is explicit and easier to audit.
+
+While the corrupt tiles are visible, trigger and ZIP exactly one snapshot:
+
+```sh
+cd ~/macbox-gdk
+bash tools/macos/capture-upscale.sh
+```
+
+The helper selects a live MFX-armed session by **log modification time**
+rather than blindly choosing the newest session directory; use
+`MACBOX_CAPTURE_SESSION=/exact/path/to/session` only if auto-selection
+cannot identify it.
+
+This broad shader capture is expensive and bounded. The snapshot
+reserves six inline readback slots for MFX color/depth/motion/exposure/
+reactive/output, even if upstream shader captures consume most other
+slots. Compare early post-pass textures with `mfx-color-before` to find
+the first color buffer containing the missing/stale 128-pixel tiles.
+**Do not infer that a partially rendered intermediate image is corrupt
+merely because it is incomplete at that point in the pass.** Capture
+readbacks after a known pass boundary when determining the cause.
