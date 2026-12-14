@@ -2497,6 +2497,40 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 static TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
+/// Whether `owner` is the sole registered D3D12 *texture* overlapping
+/// `[address, address + bytes)`. A cache key alone is not proof of logical
+/// identity: the title can create another placed texture at the same memory,
+/// possibly before that alias has ever been bound to Metal.
+///
+/// Fail closed for unknown allocations or an unregistered owner. This is a
+/// narrow validation for preserving GPU-only pixels during physical remakes;
+/// it does not change resource creation, alias handling, or memory layout.
+#[cfg(windows)]
+pub(crate) fn sole_texture_owner(address: usize, bytes: u64, owner: usize) -> bool {
+    if owner == 0 || bytes == 0 { return false; }
+    let Some(end) = (address as u64).checked_add(bytes) else { return false; };
+    let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+    if !map.get(&(address as u64)).is_some_and(|rs| rs.contains(&owner)) {
+        return false;
+    }
+    for (&other_start, owners) in map.range(..end) {
+        for &other_owner in owners {
+            if other_owner == owner { continue; }
+            // SAFETY: TEXTURES_AT entries remain live until removed under
+            // this same read/write lock in Resource::drop.
+            let other_desc = &resource(other_owner as This).desc;
+            let Some(size) = footprint(other_desc).map(|f| f.size) else {
+                // Unknown footprint cannot prove disjointness.
+                return false;
+            };
+            let Some(other_end) = other_start.checked_add(size) else { return false; };
+            if other_end > address as u64 { return false; }
+        }
+    }
+    true
+}
+
+
 /// A live reference to a title resource, taken under the lookup table's lock
 /// so the title cannot free it while the caller uses it.
 #[cfg(windows)]
