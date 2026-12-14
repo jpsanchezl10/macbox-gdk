@@ -363,6 +363,10 @@ pub(crate) struct Recording {
     stencil: u32,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
+    /// Opt-in capture: exact physical scene-color attachment of an open pass.
+    /// Readback only after end_pass emits K_END_PASS (never mid-render).
+    scene_roi_pass_color: Option<Arc<MetalTexture>>,
+    scene_roi_pass_pipe: Option<(u64, String)>,
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
     thread_counts: [u32; 3],
     /// The title's vertex buffers by slot (pipelines with input layouts).
@@ -1038,6 +1042,19 @@ impl Recording {
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
+            // The completed-pass boundary is safe for a texture blit. A
+            // readback inside an open TBDR render encoder would sample
+            // uncommitted contents, producing misleading writer evidence.
+            if let Some(tex) = self.scene_roi_pass_color.take() {
+                let (pipe_hash, label) = self.scene_roi_pass_pipe.take()
+                    .unwrap_or((0, "render_pass_without_draw_label".to_owned()));
+                if crate::snap::enqueue_scene_color_writer_roi(
+                    &mut self.current.stream, &tex, pipe_hash, &label, "render_pass"
+                ) {
+                    self.current.keep.push(tex);
+                }
+            }
+            self.scene_roi_pass_pipe = None;
             self.reset_pass_state();
         }
     }
@@ -2384,6 +2401,15 @@ impl Recording {
                 layers = 1;
             }
         }
+        // Only record the physical full-resolution target already observed
+        // as native MetalFX scene-color input on a preceding frame. Logical
+        // resource names and descriptor-base candidates are not sufficient.
+        self.scene_roi_pass_color = crate::snap::tracked_mfx_scene_color().and_then(|want| {
+            color_meta.iter().flatten()
+                .find(|(_, tex, _, _)| tex.handle == want.handle && tex.resource_id == want.resource_id)
+                .map(|(_, tex, _, _)| tex.clone())
+        });
+        self.scene_roi_pass_pipe = None;
         let mut colors = Vec::with_capacity(color_meta.len());
         for entry in color_meta {
             let (a, clear_color) = match entry {
@@ -3228,6 +3254,10 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
     {
         return false;
     }
+    // Observe the actual physical input to native MetalFX in ordinary frames,
+    // so next frame's opt-in capture can target upstream writers by identity.
+    // This has no work or retained texture when the diagnostic is disabled.
+    crate::snap::observe_mfx_scene_color(&color);
     let opt_tex = |p: This| (!p.is_null() && crate::resource::is_resource(p)).then(|| texture::texture(p)).flatten();
     let depth = opt_tex(desc.depth);
     let motion = opt_tex(desc.motion);
@@ -3471,6 +3501,12 @@ impl Recording {
     fn snap_after_call(&mut self, p: &crate::pipeline::metal::MetalPipeline, kind_tag: &'static str, work: u64) {
         if !crate::snap::capturing() {
             return;
+        }
+        // At most one pipeline-label allocation per targeted render pass;
+        // this is an attribution hint, not proof of the actual first writer.
+        if !p.compute && self.scene_roi_pass_color.is_some() && self.scene_roi_pass_pipe.is_none() {
+            let hash = crate::pipeline::all_stage_hashes(self.pipeline as This).first().map_or(0, |&(_, h)| h);
+            self.scene_roi_pass_pipe = Some((hash, crate::pipeline::stage_label(self.pipeline as This)));
         }
         if !p.compute && self.colors.iter().all(|c| c.is_none()) && crate::snap::capture_shadows() {
             if let Some(rec) = self.depth.as_ref()
@@ -3832,6 +3868,19 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
         r.current.stream.fix_bytes(&arg_fixes);
+        if r.wave_plan {
+            if let Some(scene) = crate::snap::tracked_mfx_scene_color() {
+                if r.wave.scratch.tex_writes.contains(&scene.handle) {
+                    let hash = crate::pipeline::all_stage_hashes(r.pipeline as This).first().map_or(0, |&(_, h)| h);
+                    let label = crate::pipeline::stage_label(r.pipeline as This);
+                    if crate::snap::enqueue_scene_color_writer_roi(
+                        &mut r.current.stream, &scene, hash, &label, "compute_uav_static"
+                    ) {
+                        r.current.keep.push(scene);
+                    }
+                }
+            }
+        }
         if crate::snap::metal_io_tracking() {
             // The wave planner already resolved static GPU texture writes.
             // Store recording-order breadcrumbs only; GPU execution order,
