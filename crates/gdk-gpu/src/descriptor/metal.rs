@@ -4965,13 +4965,13 @@ mod tests {
         // A remade owner's is_evicted() made the old mip-promotion
         // predicate false, so a descriptor could sample a retired texture.
         assert!(MetalHeap::texture_binding_needs_refresh(true, false));
-        assert!(texture_binding_needs_refresh(false, true));
+        assert!(MetalHeap::texture_binding_needs_refresh(false, true));
         assert!(!MetalHeap::texture_binding_needs_refresh(false, false));
         // Wrap changes scan trimmed owners; a physical remake with no wrap
         // change scans all texture owners, including writable untrimmed ones.
         assert_eq!(MetalHeap::texture_refresh_scan_kind((42, 8), (42, 8)), None);
-        assert_eq!(texture_refresh_scan_kind((42, 8), (43, 8)), Some(false));
-        assert_eq!(texture_refresh_scan_kind((42, 8), (42, 9)), Some(true));
+        assert_eq!(MetalHeap::texture_refresh_scan_kind((42, 8), (43, 8)), Some(false));
+        assert_eq!(MetalHeap::texture_refresh_scan_kind((42, 8), (42, 9)), Some(true));
     }
 
     #[test]
