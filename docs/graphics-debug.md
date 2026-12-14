@@ -13,6 +13,100 @@ cd ~/macbox-gdk
 rendering settings. You can use `--no-fg` to diagnose the original rendered
 frames without MetalFX interpolation.
 
+## Physical texture remake continuity audit (source-only, Dec 14 2026)
+
+Branch: `fix/metal-scene-color-tile-corruption`. Source implementation is
+**not** a verified fix for the game's 128x128 scene-color artifact. The game,
+Metal bridge and regression tests have not been run for these changes.
+
+### Replacement triggers in `texture_of`
+
+The cache key combines title memory layout and compressed view class; it is
+**not** a D3D12 resource-object ID. A cached allocation is physically remade
+when either the requested `MTLTextureUsage` needs bits the old allocation
+lacks, or a finer mip is requested / arrives in newly wrapped title memory.
+Different resources placed at the same address can reuse the same key, so a
+remake alone never proves that GPU-only data belongs to the new resource.
+A different key produces a separate allocation, not this replacement path.
+Creating/rendering a target does not prove its pixels have been written.
+
+### Verified source invariant and correction
+
+The old path allocated a new private Metal texture, installed it in the cache,
+marked the prior backing evicted, and refreshed descriptors without copying
+the old GPU-only pixels. This can lose valid produced contents even when the
+same D3D12 resource merely needs more usage flags.
+
+A **conservative, opt-in-by-eligibility** preservation path now uses the
+existing `Stream::copy_texture` blit, the established upload FIFO and
+GPU-late descriptor writes. It is eligible only if **all** are true:
+
+- The source and replacement are physically compatible single-sample
+  uncompressed 2D/2D-array textures, with identical native/console formats,
+  dimensions, layers, and mip range.
+- The old texture has a completed-frame GPU-write mark (not just a
+  render-target/UAV creation flag).
+- The sole observed logical D3D12 owner matches, and the live resource
+  registry confirms no other registered texture overlapping the complete
+  allocation footprint, including placed aliases never bound to Metal.
+- The source has no recorded, submitted or bindless users holding another
+  Arc, and no current-frame write. A chained remake while migration is
+  outstanding is rejected rather than silently overwriting the only copy.
+
+The GPU-to-GPU copies go after prepared CPU texture uploads and before
+`take_late` writes the replacement resource ID to descriptor heaps. The
+existing FIFO submit queue preserves ordering. Both physical allocations are
+held in the upload staging guard until the GPU completion serial is paid.
+The new private backing remains classified GPU-written (never reuploaded
+from stale title memory). If command submission is rejected, the copy
+migration is requeued rather than reported as complete; the descriptor
+publication failure path remains a risk, below.
+
+### Regression coverage added (not executed)
+
+- `gpu_content_preservation_rejects_aliases_and_inflight_writers`: pure
+  safety predicate for ownership, stale/unknown GPU writes, current-frame
+  writes, outstanding Arcs and live descriptor slots.
+- `gpu_content_replacement_requires_no_live_overlapping_texture_alias`:
+  actual D3D12 resource registry, same-address placed aliases, and
+  different-start overlapping placements.
+- `compatible_gpu_texture_remake_encodes_ordered_copy_and_keeps_both_allocations`:
+  rejects incompatible physical layouts, verifies the blit + barrier
+  command stream and old/new GPU-resource retention; on real Metal, seeds
+  the source, submits migration, reads back the new texture, and compares
+  every pixel with no intermediate CPU wait.
+- `replacement_descriptor_is_never_published_before_its_gpu_copy`:
+  GPU-late descriptor policy, old entry remaining visible until the
+  deferred write completes, and unchanged ordinary-descriptor fast path.
+
+### Unresolved risks / intentionally excluded cases
+
+1. GPU-written finer-mip promotions, 3D/MSAA/compressed/format-changing
+   remakes, dynamic/bindless UAV writes without an attributable
+   `written` timestamp, and existing in-flight/recorded work do not
+   qualify for the safe copy path. They still need specific preservation
+   and queue-order contracts before any data migration.
+2. `TEXTURES_AT` tracks live registered D3D12 textures; overlap with a
+   buffer alias, an unregistered mapping, or an externally reused console
+   address may be invisible. Hence this is conservative but **not** proof
+   of global logical ownership.
+3. A rejected Metal submission requeues the pixel copy, but the existing
+   GPU-late descriptor `Published` bookkeeping may treat rejected
+   publication as retired. Precise retry of those descriptor words must
+   be audited before claiming recovery is complete. Likewise GPU errors
+   discovered **after** a successful CPU-side submit are not correlated to
+   the individual migration's completion token here.
+4. Multiple threads can record/submit lists while a texture is replaced.
+   The strong-Arc guard excludes known in-flight holders but does not
+   constitute a cross-queue GPU hazard or memory-alias proof.
+5. No change to global Metal barriers, texture trimming/detiling, MetalFX,
+   or general render-target allocation policy was made.
+
+**Owner validation:** Review/build this branch first, then run the game's
+original camera/material scenario. The image artifact remains unresolved
+until a real game test shows otherwise; do not merge into `dev` on source
+evidence alone.
+
 ## Artifacts and limits
 
 Each launch creates a **fresh** folder outside the checkout, e.g.:
