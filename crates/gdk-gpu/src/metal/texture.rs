@@ -99,10 +99,6 @@ pub(crate) struct MetalTexture {
     pub(crate) target: bool,
     /// Set if an aliased resource later uses this texture as a GPU target/UAV.
     gpu_written: AtomicBool,
-    /// Sole D3D12 resource identity; zero after a distinct alias was seen.
-    logical_owner: AtomicUsize,
-    /// GPU-content preservation has not yet completed in submission order.
-    preserve_pending: AtomicBool,
     /// Its `MTLTextureUsage`: render targets and shader writes need theirs.
     pub(crate) usage: u64,
     pub(crate) memory: usize,
@@ -2467,7 +2463,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    texture_of(memory as usize, &desc, 0, resource as usize)
+    texture_of(memory as usize, &desc, 0)
 }
 
 /// The Metal texture of title texture `resource` read in DXGI format
@@ -2492,10 +2488,10 @@ pub(crate) fn texture_for_srv(resource: This, dxgi: u32, min_mip: u32) -> Option
         };
         if !format::view_compatible(base_fmt, wanted) {
             desc.format = dxgi;
-            return texture_of(memory as usize, &desc, min_mip, resource as usize);
+            return texture_of(memory as usize, &desc, min_mip);
         }
     }
-    texture_of(memory as usize, &desc, min_mip, resource as usize)
+    texture_of(memory as usize, &desc, min_mip)
 }
 
 /// Whether leading unmapped top mips are trimmed on streamed CPU-fed textures
@@ -2627,7 +2623,7 @@ pub(crate) fn live_view_needs_mip_promotion(t: &MetalTexture) -> bool {
     needs_mip_promotion(t, requested)
 }
 
-fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) -> Option<Arc<MetalTexture>> {
+fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<MetalTexture>> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
@@ -2642,7 +2638,6 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) ->
             && needed & !t.usage == 0
             && !needs_mip_promotion(t, min_mip)
         {
-            note_logical_owner(t, owner);
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 found_skipped(t, crate::follow_mip::Found::Alias);
                 t.gpu_written.store(true, Ordering::Relaxed);
@@ -2666,7 +2661,6 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) ->
         // GPU). Its contents are the title's to set first, as for any
         // resource placed over others' memory.
         if needed & !t.usage == 0 && !needs_mip_promotion(t, min_mip) {
-            note_logical_owner(t, owner);
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 found_skipped(t, crate::follow_mip::Found::Alias);
                 t.gpu_written.store(true, Ordering::Relaxed);
@@ -2677,53 +2671,11 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) ->
             }
             return Some(t.clone());
         }
-        // A prior migration has not yet completed. Replacing this provisional
-        // backing again could discard the only retained source before the
-        // queued GPU copy. Defer this rare second upgrade instead.
-        if t.preserve_pending.load(Ordering::Acquire) {
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!("metal: deferred chained physical remake while GPU content preservation is pending");
-            }
-            return None;
-        }
         more = t.usage;
         eff_min_mip = eff_min_mip.min(t.srv_base_mip);
     }
     let t = Arc::new(make(memory, desc, more, eff_min_mip)?);
-    t.logical_owner.store(owner, Ordering::Release);
-    // Only a single, unaliased logical owner with NO remaining command-list,
-    // descriptor or in-flight Arc references can migrate GPU-produced pixels.
-    // A newly recorded write in this frame also forbids a global prelude copy.
-    let preserve = map.get(&key).and_then(|old| {
-        let plan = compatible_copy_plan(old, &t)?;
-        // The cache only records *observed* aliases. Check the live resource
-        // registry too: an unbound placed texture might already overlap the
-        // same console bytes and must never inherit stale GPU-only pixels.
-        let uniquely_placed = crate::resource::sole_texture_owner(memory, desc, owner);
-        (uniquely_placed && preservation_safe(
-            old.logical_owner.load(Ordering::Acquire), owner,
-            old.gpu_written.load(Ordering::Acquire), old.written.load(Ordering::Acquire),
-            crate::frame::current(), Arc::strong_count(old),
-            old.live_slots.load(Ordering::Acquire),
-        )).then_some(PendingPreservation { old: old.clone(), new: t.clone(), plan })
-    });
-    if let Some(source) = preserve.as_ref() {
-        // Do not upload stale title memory over the GPU-to-GPU copy. A
-        // formerly CPU-fed allocation that became GPU-writable must also
-        // relinquish follow-mip tracking before inheriting GPU-only contents.
-        follow_gpu_written(&t);
-        t.gpu_written.store(true, Ordering::Release);
-        t.written.store(source.old.written.load(Ordering::Acquire), Ordering::Release);
-        t.tried.store(true, Ordering::Release);
-        t.preserve_pending.store(true, Ordering::Release);
-    }
     let inserted_new = map.insert(key, t.clone());
-    if let Some(p) = preserve {
-        let mut q = PENDING_PRESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        q.push(p);
-        HAS_PENDING_PRESERVATIONS.store(true, Ordering::Release);
-    }
     // Targets count too, as in `evict_unused`'s recount and the evictions.
     TOTAL_TEX_BYTES.fetch_add(t.est_bytes, Ordering::Relaxed);
     if let Some(old) = inserted_new {
@@ -2779,97 +2731,6 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32, owner: usize) ->
         by.get_or_insert_with(HashMap::default).entry(memory).or_default().push(key);
     }
     Some(t)
-}
-
-/// Relative physical Metal mip levels, restricted to compatible, full-size
-/// 2D/array textures whose GPU-produced contents have an unambiguous owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PreserveRegion { src_mip: u32, dst_mip: u32, slice: u32, size: [u32; 3] }
-
-struct PendingPreservation {
-    old: Arc<MetalTexture>,
-    new: Arc<MetalTexture>,
-    plan: Vec<PreserveRegion>,
-}
-
-static PENDING_PRESERVATIONS: Mutex<Vec<PendingPreservation>> = Mutex::new(Vec::new());
-static HAS_PENDING_PRESERVATIONS: AtomicBool = AtomicBool::new(false);
-
-fn note_logical_owner(t: &MetalTexture, owner: usize) {
-    if owner == 0 { return; }
-    let was = t.logical_owner.load(Ordering::Acquire);
-    if was != owner {
-        // Never turn an ambiguous memory alias back into an unambiguous one.
-        t.logical_owner.store(0, Ordering::Release);
-    }
-}
-
-/// Must be an existing GPU write from an earlier frame. Only the canonical
-/// texture-cache Arc may remain; command lists, descriptors and submitted
-/// segments retain their own Arcs until GPU completion.
-fn preservation_safe(
-    old_owner: usize, owner: usize, gpu_written: bool,
-    written: u64, frame: u64, strong_refs: usize, live_slots: usize,
-) -> bool {
-    owner != 0 && old_owner == owner && gpu_written
-        && written != u64::MAX && written < frame
-        && strong_refs == 1 && live_slots == 0
-}
-
-fn compatible_copy_plan(old: &MetalTexture, new: &MetalTexture) -> Option<Vec<PreserveRegion>> {
-    if old.is_evicted() || old.format != new.format || old.console_format != new.console_format
-        || old.kind != new.kind || !matches!(old.kind, kind::TWO | kind::TWO_ARRAY)
-        || old.samples != 1 || new.samples != 1
-        || old.width != new.width || old.height != new.height
-        || old.depth_or_layers != new.depth_or_layers || old.mips != new.mips
-        // A newly exposed finer mip has no predecessor to copy from. A
-        // GPU-written texture cannot safely fill it from stale CPU memory.
-        || old.base_mip != new.base_mip || format::compressed(old.format)
-    { return None; }
-    let mut plan = Vec::new();
-    for slice in 0..old.depth_or_layers {
-        for mip in old.base_mip..old.mips {
-            plan.push(PreserveRegion {
-                src_mip: mip - old.base_mip,
-                dst_mip: mip - new.base_mip,
-                slice,
-                size: [(old.width >> mip).max(1), (old.height >> mip).max(1), 1],
-            });
-        }
-    }
-    (!plan.is_empty()).then_some(plan)
-}
-
-pub(crate) fn has_pending_preservations() -> bool {
-    HAS_PENDING_PRESERVATIONS.load(Ordering::Acquire)
-}
-
-pub(crate) fn preservation_pending(t: &MetalTexture) -> bool {
-    t.preserve_pending.load(Ordering::Acquire)
-}
-
-/// Emit the copy into the established FIFO upload stream, before GPU-late
-/// descriptor publications. This never inserts a copy into an open render
-/// encoder or introduces a CPU/GPU wait.
-pub(crate) fn emit_pending_preservations(stream: &mut Stream) -> Option<Staging> {
-    if !has_pending_preservations() { return None; }
-    let pending = {
-        let mut q = PENDING_PRESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        let items = std::mem::take(&mut *q);
-        HAS_PENDING_PRESERVATIONS.store(false, Ordering::Release);
-        items
-    };
-    if pending.is_empty() { return None; }
-    for p in &pending {
-        for region in &p.plan {
-            stream.copy_texture(
-                (p.old.handle, region.src_mip, region.slice), [0, 0, 0], region.size,
-                (p.new.handle, region.dst_mip, region.slice), [0, 0, 0],
-            );
-        }
-    }
-    stream.barrier_scoped(Stream::BARRIER_SCOPE_TEX_ONLY_BIT);
-    Some(Staging { _chunks: Vec::new(), _late: None, _pins: Vec::new(), preservation: pending })
 }
 
 /// Textures replaced by one with more usage (heap slots may still name them).
@@ -3140,8 +3001,6 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         samples,
         target,
         gpu_written: AtomicBool::new(target),
-        logical_owner: AtomicUsize::new(0),
-        preserve_pending: AtomicBool::new(false),
         usage,
         memory,
         layout,
@@ -3428,7 +3287,6 @@ impl StagingBatch {
             _chunks: self.done,
             _late: None,
             _pins: self.pins,
-            preservation: Vec::new(),
         })
     }
 }
@@ -3440,7 +3298,6 @@ pub(crate) struct Staging {
     _chunks: Vec<StagingChunk>,
     _late: Option<crate::descriptor::metal::Published>,
     _pins: Vec<super::memory::Pins>,
-    preservation: Vec<PendingPreservation>,
 }
 
 // SAFETY: plain memory of ours and retained Metal buffers.
@@ -3452,29 +3309,13 @@ unsafe impl Sync for Staging {}
 pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
     let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
     let raw = chunk.raw();
-    Some((raw.handle, raw.at, Staging { _chunks: vec![chunk], _late: None, _pins: Vec::new(), preservation: Vec::new() }))
+    Some((raw.handle, raw.at, Staging { _chunks: vec![chunk], _late: None, _pins: Vec::new() }))
 }
 
 impl Staging {
     /// Keeps `late` until the GPU ran what reads this memory.
     pub(crate) fn keep(&mut self, late: crate::descriptor::metal::Published) {
         self._late = Some(late);
-    }
-
-    /// Called only after the GPU completion serial is paid.
-    pub(crate) fn complete_preservations(&self) {
-        for p in &self.preservation {
-            p.new.preserve_pending.store(false, Ordering::Release);
-        }
-    }
-
-    /// Submission rejection is not completion; retain both resources and
-    /// requeue the migration rather than exposing an incomplete replacement.
-    pub(crate) fn retry_preservations(&mut self) {
-        if self.preservation.is_empty() { return; }
-        let mut q = PENDING_PRESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        q.append(&mut self.preservation);
-        HAS_PENDING_PRESERVATIONS.store(true, Ordering::Release);
     }
 }
 
@@ -4063,8 +3904,6 @@ impl MetalTexture {
                         samples: 1,
                         target: true,
                         gpu_written: AtomicBool::new(true),
-                        logical_owner: AtomicUsize::new(0),
-                        preserve_pending: AtomicBool::new(false),
                         usage: 1 | 2 | 0x10,
                         memory: 0,
                         layout: None,
@@ -5620,102 +5459,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_content_preservation_rejects_aliases_and_inflight_writers() {
-        let frame = 101;
-        assert!(preservation_safe(42, 42, true, 100, frame, 1, 0),
-            "a completed single-owner GPU write is safe to migrate");
-        assert!(!preservation_safe(42, 99, true, 100, frame, 1, 0),
-            "another D3D12 resource over the same memory must not inherit pixels");
-        assert!(!preservation_safe(0, 42, true, 100, frame, 1, 0),
-            "a memory key shared by distinct resource objects is ambiguous");
-        assert!(!preservation_safe(42, 42, false, 100, frame, 1, 0),
-            "CPU-fed resources must reload title memory, not copy GPU data");
-        assert!(!preservation_safe(42, 42, true, u64::MAX, frame, 1, 0),
-            "an allocated render target is not proof of an actual GPU write");
-        assert!(!preservation_safe(42, 42, true, frame, frame, 1, 0),
-            "a writer recorded in the current frame may precede the copy in the same list");
-        assert!(!preservation_safe(42, 42, true, 100, frame, 2, 0),
-            "a recording or in-flight segment still owns the source Arc");
-        assert!(!preservation_safe(42, 42, true, 100, frame, 1, 1),
-            "a live bindless slot is an in-flight alias risk");
-    }
-
-    #[test]
-    fn compatible_gpu_texture_remake_encodes_ordered_copy_and_keeps_both_allocations() {
-        needs_bridge!("compatible_gpu_texture_remake_encodes_ordered_copy_and_keeps_both_allocations");
-        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
-        let res = crate::resource::test_texture(128, 128, 28, 0);
-        let (_, mut desc) = crate::resource::texture_memory(res).expect("texture desc");
-        desc.flags = RENDER_TARGET;
-        let old = Arc::new(make(0x6100_0000, &desc, 0, 0).expect("original RT"));
-        let new = Arc::new(make(0x6100_0000, &desc, 0x10, 0).expect("usage-upgraded RT"));
-        let plan = compatible_copy_plan(&old, &new).expect("exact same logical pixel layout");
-        assert_eq!(plan, vec![PreserveRegion { src_mip: 0, dst_mip: 0, slice: 0, size: [128, 128, 1] }]);
-        let mut incompatible = make(0x6100_0000, &desc, 0, 0).expect("incompatible candidate");
-        incompatible.base_mip = 1;
-        assert!(compatible_copy_plan(&old, &incompatible).is_none(), "missing finer mip cannot be filled");
-        incompatible.base_mip = 0;
-        incompatible.console_format = 87;
-        assert!(compatible_copy_plan(&old, &incompatible).is_none(), "different format is not a transparent remake");
-
-        old.logical_owner.store(0x55, Ordering::Release);
-        note_logical_owner(&old, 0x66);
-        assert_eq!(old.logical_owner.load(Ordering::Acquire), 0);
-        note_logical_owner(&old, 0x55);
-        assert_eq!(old.logical_owner.load(Ordering::Acquire), 0, "alias ambiguity is irreversible");
-
-        new.preserve_pending.store(true, Ordering::Release);
-        let refs = (Arc::strong_count(&old), Arc::strong_count(&new));
-        {
-            let mut queue = PENDING_PRESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-            queue.push(PendingPreservation { old: old.clone(), new: new.clone(), plan });
-            HAS_PENDING_PRESERVATIONS.store(true, Ordering::Release);
-        }
-        // Seed the old private RT using the established Metal upload encoder,
-        // enqueue migration behind it, then read back the new private RT.
-        // No CPU wait is inserted between the three GPU commands.
-        const PITCH: usize = 128 * 4;
-        const BYTES: usize = PITCH * 128;
-        let metal = super::super::metal().unwrap();
-        let seed = metal.new_buffer(BYTES).expect("seed buffer");
-        let readback = metal.new_buffer(BYTES).expect("readback buffer");
-        let expected: Vec<u8> = (0..BYTES).map(|i| ((i * 37 + 11) & 255) as u8).collect();
-        // SAFETY: new_buffer returned a CPU-mapped shared buffer of BYTES.
-        unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), seed.cpu as *mut u8, BYTES); }
-        let mut upload = Stream::default();
-        upload.upload(seed.handle, 0, PITCH as u64, BYTES as u64, old.handle, 0, 0,
-            [0, 0, 0], [128, 128, 1]);
-        let first_serial = metal.submit(&mut upload).expect("submit old GPU-content write");
-
-        let mut stream = Stream::default();
-        let keeper = emit_pending_preservations(&mut stream).expect("scheduled copy");
-        assert_eq!(stream.words()[0] & 0xffff, super::super::stream::Kind::CopyTexture as u64);
-        assert_eq!(stream.words()[16] & 0xffff, super::super::stream::Kind::Barrier as u64);
-        assert!(Arc::strong_count(&old) > refs.0 && Arc::strong_count(&new) > refs.1,
-            "source and replacement must both remain alive through the submission");
-        assert!(preservation_pending(&new), "descriptor must stay GPU-late until completion");
-        let copy_serial = metal.submit(&mut stream).expect("submit content-preserving remake");
-        assert!(copy_serial >= first_serial);
-        let mut download = Stream::default();
-        download.download(new.handle, 0, 0, [0, 0, 0], [128, 128, 1],
-            readback.handle, 0, PITCH as u64, BYTES as u64);
-        let last_serial = metal.submit(&mut download).expect("submit replacement readback");
-        assert!(metal.wait(last_serial, std::time::Duration::from_secs(5)) >= last_serial,
-            "in-flight GPU write, migration and readback must complete in that order");
-        // SAFETY: the readback is CPU-visible and all preceding GPU work completed.
-        let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES) };
-        assert_eq!(actual, expected.as_slice(),
-            "compatible physical remake must preserve every previously GPU-written texel");
-        metal.release(seed.handle);
-        metal.release(readback.handle);
-        keeper.complete_preservations();
-        assert!(!preservation_pending(&new), "only GPU completion releases the descriptor gate");
-        drop(keeper);
-        assert_eq!(Arc::strong_count(&old), refs.0);
-        assert_eq!(Arc::strong_count(&new), refs.1);
-    }
-
-    #[test]
     fn queued_texture_reenqueue_waits_for_drain_lock_and_is_not_lost() {
         needs_bridge!("queued_texture_reenqueue_waits_for_drain_lock_and_is_not_lost");
         let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
@@ -5909,7 +5652,7 @@ mod tests {
         .cast::<u8>();
         assert!(!mem.is_null());
         let before = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
-        let target = texture_of(mem as usize, &depth, 0, 0).expect("a depth target");
+        let target = texture_of(mem as usize, &depth, 0).expect("a depth target");
         assert!(target.target);
         let made = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
         assert_eq!(
@@ -5960,13 +5703,13 @@ mod tests {
             VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         }.cast::<u8>();
         assert!(!mem.is_null());
-        let first = texture_of(mem as usize, &desc, 0, 0).expect("first texture incarnation");
+        let first = texture_of(mem as usize, &desc, 0).expect("first texture incarnation");
         let old_handle = first.handle;
         first.live_slots.store(1, Ordering::Release);
         forget_at(mem as u64);
         assert!(first.is_evicted(), "retirement must invalidate cached owner identity");
         assert_eq!(first.handle, old_handle, "an old descriptor can keep the original Metal handle alive");
-        let second = texture_of(mem as usize, &desc, 0, 0).expect("new texture incarnation");
+        let second = texture_of(mem as usize, &desc, 0).expect("new texture incarnation");
         assert!(!Arc::ptr_eq(&first, &second), "an address reused after release must not return the retired target");
         assert!(!second.is_evicted());
         first.live_slots.store(0, Ordering::Release);

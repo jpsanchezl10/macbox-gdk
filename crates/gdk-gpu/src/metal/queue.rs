@@ -394,9 +394,6 @@ fn pay(owed: Owed) {
         crate::fence::set(fence as This, value);
     }
     finish_pending(&owed.pending_ids);
-    for staging in &owed.staging {
-        staging.complete_preservations();
-    }
 }
 
 /// Runs what may run, queueing ready batches to the async Metal submit worker:
@@ -753,9 +750,7 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried()
-        && !super::texture::has_pending_preservations()
-        && !crate::descriptor::metal::has_late() {
+    if !full && !super::texture::has_untried() && !crate::descriptor::metal::has_late() {
         return;
     }
     if super::metal().is_none() {
@@ -825,12 +820,6 @@ fn drain_uploads_into(
             guard
         }
     };
-    // The physical migration is in the same FIFO upload stream and must
-    // precede GPU-late descriptor writes. Never present a new resource ID
-    // before its preserved texels have been copied.
-    if let Some(keep) = super::texture::emit_pending_preservations(uploads) {
-        staging.push(keep);
-    }
     match early {
         None => staging.extend(crate::descriptor::metal::take_late(uploads)),
         Some(late) => staging.extend(crate::descriptor::metal::take_late_skipping(late, uploads)),
@@ -1109,7 +1098,6 @@ fn workers() {
                             counts.submit(started.elapsed());
                         }
                         drop(keep_bytes);
-                        let mut owed = owed;
                         let serial = match res {
                             Ok(serial) => {
                                 last_submitted = last_submitted.max(serial);
@@ -1127,10 +1115,10 @@ fn workers() {
                                 // rejected stream invalidates CPU-fed content
                                 // conservatively on the next preparation pass.
                                 super::texture::note_failed_submit();
-                                for stage in &mut owed.staging { stage.retry_preservations(); }
                                 None
                             }
                         };
+                        let mut owed = owed;
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             let s = match serial {
@@ -1147,7 +1135,7 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Uploads { seq, mut stream, mut staging } => {
+                    SubmitJob::Uploads { seq, mut stream, staging } => {
                         let res = m.submit_opts_detailed(&mut stream, 2);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -1162,7 +1150,6 @@ fn workers() {
                                 Err(fail) => {
                                     log_submit_failure(stream.sealed(), false, true, fail);
                                     super::texture::note_failed_submit();
-                                    for stage in &mut staging { stage.retry_preservations(); }
                                     c.last
                                 }
                             }
