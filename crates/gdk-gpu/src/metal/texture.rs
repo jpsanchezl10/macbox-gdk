@@ -2713,6 +2713,30 @@ fn atomic_usage(raw_format: u64, samples: u32, usage: u64) -> u64 {
     }
 }
 
+/// RGB9E5 is physically allocated as R32_UINT to support R32_UINT UAV aliases.
+/// If the first view omits ShaderAtomic, a later atomic alias upgrades usage
+/// 0x13 -> 0x33 and recreates the GPU-only texture *without its old contents*.
+/// That can invalidate tiled light/shadow data written by an earlier pass.
+/// Eagerly include ShaderAtomic on the physically R32_UINT backing so both
+/// aliases use the same allocation. Only the R32_UINT backing gets this flag;
+/// a native RGB9E5 or R32_FLOAT texture never does.
+fn atomic_usage_for_backing(raw: u64, backing: u64, samples: u32, usage: u64, eager_alias: bool) -> u64 {
+    if eager_alias && raw == mtl::RGB9E5_FLOAT && backing == mtl::R32_UINT {
+        atomic_usage(backing, samples, usage)
+    } else {
+        atomic_usage(raw, samples, usage)
+    }
+}
+
+fn eager_rgb9e5_alias_atomics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("MACBOX_METAL_RGB9E5_ATOMIC")
+            .ok()
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
 /// `MACBOX_METAL_RT_COMPRESS` (default OFF; `=1` omits speculative
 /// `MTLTextureUsageShaderWrite` on pure render targets).
 pub(crate) fn rt_compress_enabled() -> bool {
@@ -2834,10 +2858,15 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         0
     };
     let mut usage = usage_for(desc) | more | upfront_write;
+    let eager_alias = eager_rgb9e5_alias_atomics()
+        && raw_format == mtl::RGB9E5_FLOAT
+        && format == mtl::R32_UINT
+        && samples == 1;
+    let add_atomic = atomic_usage_for_backing(raw_format, format, samples, usage, eager_alias);
     if !format::shader_writable(format) {
         usage &= !(2 | 0x20);
     } else {
-        usage |= atomic_usage(raw_format, samples, usage);
+        usage |= add_atomic;
     }
     let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
     let mips = crate::resource::mip_count(desc);
@@ -2879,7 +2908,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     let alloc_width = (desc.width >> base_mip).max(1);
     let alloc_height = (u64::from(desc.height.max(1)) >> base_mip).max(1);
     let alloc_levels = u64::from(mips.saturating_sub(base_mip).max(1));
-    let made = m.texture(TextureArgs {
+    let allocate = |usage| m.texture(TextureArgs {
         kind,
         format,
         width: alloc_width,
@@ -2892,7 +2921,23 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         // Private: the GPU's memory only; uploads come by blit.
         storage: 2,
         ..Default::default()
-    })?;
+    });
+    // Some Metal devices may reject the extra usage combination. Fall back to
+    // the old allocation behavior rather than breaking all material creation.
+    // The unsupported path can still lose content on alias upgrades and
+    // should be reported, not silently presented as a universal fix.
+    let made = match allocate(usage) {
+        Some(tex) => tex,
+        None if eager_alias && add_atomic != 0 && more & 0x20 == 0 => {
+            usage &= !add_atomic;
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("metal: RGB9E5/R32_UINT atomic alias allocation unsupported; reverting to legacy usage (alias remakes may lose contents)");
+            }
+            allocate(usage)?
+        }
+        None => return None,
+    };
     let follow = crate::follow_mip::on()
         && follow_of(target, mips.saturating_sub(base_mip), kind, &spans, usage)
             .map_err(crate::follow_mip::left)
@@ -6048,6 +6093,23 @@ mod tests {
         let unaligned_rel = [(0usize, 13usize, 13 + page)];
         assert_eq!(hash_sub_and_pages(&buf, &unaligned_rel, &mut out), hash_bytes(&buf));
         assert_eq!(out, [(0, hash_bytes(&buf[13..13 + page]))]);
+    }
+
+    #[test]
+    fn packed_hdr_r32_backing_allocates_atomic_usage_before_aliases() {
+        use mtl::*;
+        let initial = 0x13; // ShaderRead|ShaderWrite|PixelFormatView
+        assert_eq!(atomic_usage(RGB9E5_FLOAT, 1, initial), 0,
+            "logical RGB9E5 must never be treated as an atomic pixel format");
+        assert_eq!(atomic_usage_for_backing(RGB9E5_FLOAT, R32_UINT, 1, initial, true), 0x20,
+            "physically R32_UINT backing needs atomic capability before any UAV alias");
+        assert_eq!(initial | atomic_usage_for_backing(RGB9E5_FLOAT, R32_UINT, 1, initial, true), 0x33,
+            "subsequent atomic aliases must not force a 0x13->0x33 remake");
+        assert_eq!(atomic_usage_for_backing(RGB9E5_FLOAT, R32_UINT, 1, initial, false), 0);
+        assert_eq!(atomic_usage_for_backing(RGB9E5_FLOAT, RGB9E5_FLOAT, 1, initial, true), 0);
+        assert_eq!(atomic_usage_for_backing(RGB9E5_FLOAT, R32_UINT, 4, initial, true), 0);
+        assert_eq!(atomic_usage_for_backing(R32_FLOAT, R32_FLOAT, 1, initial, true), 0);
+        assert_eq!(atomic_usage_for_backing(RGBA8_UNORM, RGBA8_UNORM, 1, initial, true), 0);
     }
 
     #[test]
