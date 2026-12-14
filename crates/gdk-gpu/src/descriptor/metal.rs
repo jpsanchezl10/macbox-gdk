@@ -544,6 +544,10 @@ pub(crate) struct MetalHeap {
     slot_locks: Box<[CachePadded<Mutex<HashMap<u32, Arc<crate::metal::texture::MetalTexture>>>>]>,
     /// Lock-free bitset mirroring keys in `slot_locks` so non-texture slots skip HashMap lookup.
     tex_bits: Box<[AtomicU64]>,
+    /// Only descriptor slots naming physically mip-trimmed textures.
+    /// Updated with the slot's entry under its stripe lock so wrap-epoch
+    /// changes need not scan every live descriptor (or take all stripe locks).
+    trimmed_bits: Box<[AtomicU64]>,
     /// The frame of the last whole scan.
     scanned: AtomicU64,
     /// Last source-memory wrap generation checked for active descriptors of
@@ -645,6 +649,7 @@ impl MetalHeap {
             chunk_seen,
             slot_locks: (0..SLOT_LOCKS).map(|_| CachePadded::new(Mutex::new(HashMap::default()))).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            trimmed_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             mip_epoch: Mutex::new(0),
             forgotten: Mutex::new(Vec::new()),
@@ -942,12 +947,22 @@ impl MetalHeap {
             return;
         }
         let mut to_refresh = Vec::new();
-        for stripe in &self.slot_locks {
-            let bindings = stripe.lock().unwrap_or_else(|e| e.into_inner());
-            for (&index, tex) in bindings.iter() {
-                if crate::metal::texture::live_view_needs_mip_promotion(tex) {
-                    self.keys[index as usize].store(FORGOTTEN_KEY, Ordering::Release);
-                    to_refresh.push(index);
+        for (word, flags) in self.trimmed_bits.iter().enumerate() {
+            let mut candidates = flags.load(Ordering::Acquire);
+            while candidates != 0 {
+                let bit = candidates.trailing_zeros() as usize;
+                candidates &= candidates - 1;
+                let index = (word << 6) + bit;
+                if index >= self.count as usize {
+                    continue;
+                }
+                let stripe = self.slot_locks[(index >> 8) & (SLOT_LOCKS - 1)]
+                    .lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tex) = stripe.get(&(index as u32))
+                    && crate::metal::texture::live_view_needs_mip_promotion(tex)
+                {
+                    self.keys[index].store(FORGOTTEN_KEY, Ordering::Release);
+                    to_refresh.push(index as u32);
                 }
             }
         }
@@ -2008,6 +2023,11 @@ impl MetalHeap {
     ) {
         let i = index as usize;
         let bit = 1u64 << (i & 63);
+        if named.is_some_and(|tex| tex.base_mip > 0 && !tex.target) {
+            self.trimmed_bits[i >> 6].fetch_or(bit, Ordering::Release);
+        } else {
+            self.trimmed_bits[i >> 6].fetch_and(!bit, Ordering::Release);
+        }
         if !late && self.late_bits[i >> 6].load(Ordering::Acquire) & bit == 0 {
             // SAFETY: inside our entries.
             unsafe { write_entry(self.entries.add(i), entry) };
