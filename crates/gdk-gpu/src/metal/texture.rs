@@ -1334,10 +1334,11 @@ pub(crate) fn queue_upload(t: &Arc<MetalTexture>) -> bool {
     if stale {
         t.checked.store(u64::MAX, Ordering::Relaxed);
     }
-    if stale || !tried {
+    let mip_needed = t.needs_mip_upload.load(Ordering::Acquire);
+    if stale || !tried || mip_needed {
         enqueue_untried(t);
     }
-    stale || !tried || t.needs_mip_upload.load(Ordering::Acquire)
+    stale || !tried || mip_needed
 }
 
 /// Records that a live descriptor-heap slot stopped viewing `t`.
@@ -1629,6 +1630,10 @@ struct DirtyWork {
 /// frame, in turn.
 const CHECKS_PER_FRAME: usize = 64;
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
+/// A staging/detile failure made a texture's previous content state
+/// unreliable. Force the next full frame scan to look at pending retries
+/// even when cached write-watch bits still report clean.
+static RETRY_FAILED: AtomicBool = AtomicBool::new(false);
 
 static UP_SCAN_NS: AtomicU64 = AtomicU64::new(0);
 static UP_DETACH_NS: AtomicU64 = AtomicU64::new(0);
@@ -1994,6 +1999,7 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
     // the switch): narrowings now due join the pass, and after a tracker was
     // replaced the scan reads tracker bits afresh, as the sweep does.
     let follow_flags = crate::follow_mip::take_flags();
+    let retry_failed = RETRY_FAILED.swap(false, Ordering::AcqRel);
     if follow_flags & crate::follow_mip::NARROW != 0 {
         narrow_due(frame, &mut initial_untried);
     }
@@ -2100,10 +2106,14 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
         for (i, e) in viewed.iter().enumerate() {
             let b = e.bit.load(Ordering::Relaxed);
             if b != u32::MAX {
-                if crate::watch::clean_bit(Some(b)) {
+                let clean = crate::watch::clean_bit(Some(b));
+                if clean && !retry_failed {
                     continue;
                 }
                 let t = &e.tex;
+                if clean && !t.needs_mip_upload.load(Ordering::Acquire) {
+                    continue;
+                }
                 if t.live_slots.load(Ordering::Relaxed) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
                     out.push(t.clone());
                 }
@@ -3506,6 +3516,22 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
     }
 }
 
+/// Marks subresources needing another upload after staging or detiling
+/// failed. If the plan was aborted, later entries were not attempted at all;
+/// conservatively retry every planned subresource. A zero hash means that
+/// a tracked texture cannot skip the retry even if its dirty bit was taken.
+fn invalidate_failed_uploads(hashes: &mut [u64], planned: &[usize], failed: &[usize], aborted: bool) -> bool {
+    if !aborted && failed.is_empty() {
+        return false;
+    }
+    for &sub in if aborted { planned } else { failed } {
+        if let Some(hash) = hashes.get_mut(sub) {
+            *hash = 0;
+        }
+    }
+    true
+}
+
 /// Digest all bytes copied from untracked title memory. Sampling one word
 /// per 256 bytes silently missed writes confined to the gaps (including
 /// the final bytes of an allocation), leaving a host texture stale until
@@ -4704,6 +4730,7 @@ impl MetalTexture {
             let mut page_addrs: Vec<u64> = Vec::new();
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
+            let planned_subs: Vec<usize> = plan.iter().map(|(sub, _)| *sub).collect();
             let mut aborted = false;
             let cmds_before = cmds.len();
             let mut first_upload_page_hashes: Vec<(usize, usize, u64)> = Vec::new();
@@ -5066,6 +5093,15 @@ impl MetalTexture {
                     });
                     st.page_hashes[pi] = if failed { 0 } else { h };
                 }
+            }
+            // Do not consider a failed detile or staging allocation to have
+            // populated the host subresource. The dirty tracker has already
+            // been consumed and the source bytes may remain unchanged, so a
+            // subsequent pass must retry even without another title write.
+            if invalidate_failed_uploads(&mut st.hashes, &planned_subs, &failed_subs, aborted) {
+                self.needs_mip_upload.store(true, Ordering::Release);
+                self.checked.store(u64::MAX, Ordering::Release);
+                RETRY_FAILED.store(true, Ordering::Release);
             }
             if let Some((p, _, before)) = fp {
                 use crate::follow_mip::{self as fm, C};
@@ -5482,6 +5518,17 @@ mod tests {
             ..map(0, 700, 1)
         };
         assert!(candidates(&[plane, map(a, 990, 0)]).is_empty());
+    }
+
+    #[test]
+    fn failed_detile_invalidation_retries_unchanged_source_memory() {
+        let mut hashes = vec![11, 22, 33, 44, 55];
+        assert!(!invalidate_failed_uploads(&mut hashes, &[1, 2, 3], &[], false));
+        assert_eq!(hashes, [11, 22, 33, 44, 55]);
+        assert!(invalidate_failed_uploads(&mut hashes, &[1, 2, 3], &[2], false));
+        assert_eq!(hashes, [11, 22, 0, 44, 55], "only the failed mip is unknown");
+        assert!(invalidate_failed_uploads(&mut hashes, &[1, 3, 4], &[3], true));
+        assert_eq!(hashes, [11, 0, 0, 0, 0], "an aborted upload leaves every planned mip due");
     }
 
     #[test]
