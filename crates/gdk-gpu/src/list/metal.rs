@@ -5288,14 +5288,6 @@ impl Recording {
         self.flush_compute_wave();
         self.flush_clears_for(src.resource);
         self.flush_clears_for(dst.resource);
-        if crate::snap::scene_roi_tracking() {
-            if let Some(to) = crate::metal::texture::texture(dst.resource) {
-                crate::snap::note_scene_color_candidate(&to, "copy_region_requested", || {
-                    format!("dst_res={:#x} dst_kind={} dst_sub={} src_res={:#x} src_kind={} at={at:?} box={source_box:?}",
-                        dst.resource as usize, dst.kind, dst.footprint.offset, src.resource as usize, src.kind)
-                });
-            }
-        }
         const FOOTPRINT: u32 = 1;
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
@@ -5305,6 +5297,10 @@ impl Recording {
                 else {
                     return false;
                 };
+                crate::snap::note_scene_color_candidate(&to, "copy_texture_requested", || {
+                    format!("dst_res={:#x} dst_sub={} src_res={:#x} src_sub={} at={at:?} box={source_box:?}",
+                        dst.resource as usize, dst.footprint.offset, src.resource as usize, src.footprint.offset)
+                });
                 let from_elem = crate::resource::element(from_format);
                 let to_elem = crate::resource::element(to_format);
                 // Block-size-matched uncompressed <-> BC copy (e.g. RGBA32_UINT -> BC3):
@@ -5464,6 +5460,10 @@ impl Recording {
             }
             (true, false) => {
                 let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                crate::snap::note_scene_color_candidate(&to, "upload_texture_requested", || {
+                    format!("dst_res={:#x} dst_sub={} at={at:?} box={source_box:?}",
+                        dst.resource as usize, dst.footprint.offset)
+                });
                 let f = &src.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(src.resource) else { return false };
                 let extent = [f.width, f.height, f.depth];
@@ -5594,19 +5594,15 @@ impl Recording {
     /// `ResolveSubresource`: resolves multisampled `src` (`src_sub`) into
     /// single-sampled `dst` (`dst_sub`) with optional DXGI `format`.
     fn resolve_subresource(&mut self, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) -> bool {
-        if crate::snap::scene_roi_tracking() {
-            if let Some(to) = crate::metal::texture::texture(dst) {
-                crate::snap::note_scene_color_candidate(&to, "resolve_requested", || {
-                    format!("dst_res={:#x} dst_sub={dst_sub} src_res={:#x} src_sub={src_sub} format={format}",
-                        dst as usize, src as usize)
-                });
-            }
-        }
         let (Some((from, src_level, src_slice, _)), Some((to, dst_level, dst_slice, _))) =
             (texture_at(src, src_sub), texture_at(dst, dst_sub))
         else {
             return false;
         };
+        crate::snap::note_scene_color_candidate(&to, "resolve_requested", || {
+            format!("dst_res={:#x} dst_sub={dst_sub} src_res={:#x} src_sub={src_sub} format={format}",
+                dst as usize, src as usize)
+        });
         let mtl_fmt = if format != 0 {
             let pc = crate::resource::pc_format(format);
             let f = crate::metal::format::pixel(pc);
