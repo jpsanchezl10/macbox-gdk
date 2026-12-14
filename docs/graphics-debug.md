@@ -356,3 +356,66 @@ in-game evidence. Do not automatically copy the old Metal allocation
 into a new aliased resource merely because it shares a memory address.
 The owner must confirm the artifact disappears, with MetalFX on and off,
 before the rendering issue can be marked fixed.
+
+
+## One-shot shader input/output tracer — rectangular material bug
+
+The shader-pass comparison for frame 3317 showed a rectangular patch in the
+output captured after `CS_SceneColorTemporalResolveDualOutputDOFAware`; this
+does **not** prove that shader created the defect. To distinguish inherited
+corruption from corruption introduced at this stage, the native Metal capture
+has an opt-in **pre/post dispatch probe** keyed by shader stage name.
+
+Use **normal mip and texture settings**; do not disable mip trimming or cap
+streamed-texture dimensions. This investigation targets one shader dispatch
+and limits pre/post GPU texture readbacks to 10 textures / 32 MiB, reserving
+three texture slots and a quarter of the byte budget for outputs.
+
+```sh
+cd ~/macbox-gdk
+git switch fix/gfx-correctness-20261213
+git pull --ff-only origin fix/gfx-correctness-20261213
+MACBOX_SNAP_IO_PIPE=CS_SceneColorTemporalResolveDualOutputDOFAware \
+MACBOX_SNAP_IO_MAX_TEX=10 MACBOX_SNAP_IO_MAX_MIB=32 \
+MACBOX_SNAP_MFX=1 MACBOX_SNAP_SCREEN_ONLY=1 \
+MACBOX_SNAP_SHADOWS=0 MACBOX_SNAP_TRACE=none \
+MACBOX_SNAP_AUTO_EVERY=0 \
+  ./macbox.sh --gpu-debug --fg --stats 2 --log info
+```
+
+With the rectangles on screen, in a second Terminal:
+
+```sh
+cd ~/macbox-gdk
+bash tools/macos/capture-upscale.sh
+```
+
+Upload `~/Desktop/macbox-upscale-boundary.zip`. The `summary.txt`
+section `TARGETED SHADER INPUT/OUTPUT` lists each **statically resolved**
+shader descriptor with its source D3D12 view, mirrored Metal entry, physical
+texture ID/handle, format, mip base, last known written frame and associated
+`io-pre-*` or `io-post-*` readback. Input capture happens in command-stream
+order **before** that dispatch, output capture **after** it. Their shared
+`pass_ord` identifies the same probed dispatch, independent of the later
+ordinary shader census ordinal.
+
+Unresolved bindless/dynamically indexed descriptors, missing Metal mirrors,
+unsupported formats and exhausted readback budgets are flagged explicitly.
+`io_target=... claimed=false` means the shader was not encountered during
+the manual capture interval. `capture_status=partial` is expected if any
+requested dependency was not captured; do not interpret absent images as
+correct textures. Producer hints are **recording-order, statically resolved
+compute writes only**, not proof of GPU execution order or the actual last
+writer. Render passes, clears, copies, uploads and dynamic descriptor writes
+are not yet covered by those hints.
+
+The existing `MACBOX_SNAP_PIPES` filter is intentionally left empty here so
+ordinary shader-pass snapshots do not consume the IO budget. The targeted
+probe is independently armed by `MACBOX_SNAP_IO_PIPE`. Its readbacks are
+exempt from `MACBOX_SNAP_SCREEN_ONLY`: smaller material/history textures
+might be the source of the defect.
+
+This is diagnostic instrumentation, **not a rendering fix**. Snapshot
+readbacks still need GPU command submission and completion; gameplay can
+briefly stall on capture. If it hangs rather than completing, stop the test
+and provide `session.log` from the newest graphics-debug session.
