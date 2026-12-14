@@ -54,6 +54,42 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 ---
 
+## Optional ScriptHook VI / Chiev VI (experimental; offline story mode only)
+
+MacBox can opt in to ScriptHook VI's `victory_on_title_mapped` hosted-start ABI.
+This is disabled by default; it is **not** a general-purpose DLL injector, and
+does not change the GPU backend or guarantee that a mod's D3D12/Win32 overlay works.
+
+1. Close the game. Extract the Chiev VI release ZIP on your Mac. Do **not**
+   run its Windows `Chiev-VI-Setup.exe` or `.cmd` installer.
+2. Copy the release's entire `shvi` directory beside the title executable,
+   preserving `shvi/shvi_core.dll`, `shvi/plugins/trainer.asi`,
+   `shvi/natives/`, and `shvi/lang/`. You do **not** need a larp folder.
+3. From the MacBox GDK repository, launch the title with the opt-in switch:
+
+   ```bash
+   MACBOX_SHVI=1 ./macbox.sh "/absolute/path/to/game_scarlett_master.exe"
+   ```
+
+4. In the MacBox terminal output, look for `MacBox ScriptHook VI: hosted
+   startup accepted`. Check `<game>/shvi/shvi.log` for the mod's own
+   startup result. After loading an **offline story-mode** save, try **F4**
+   (or **Fn+F4** on some Mac keyboards).
+
+The loader uses the original game executable's absolute path and image address,
+and keeps the DLL loaded until the process exits. When the DLL is absent,
+cannot be loaded, does not export the hosted-start function, or declines
+startup, MacBox reports the problem and proceeds with the unmodded title.
+Set `MACBOX_SHVI=0` or omit it to disable loading on the next launch.
+
+**Known limitation:** This code only supplies the hosted-start hook. The
+trainer's Windows keyboard hooks and D3D12 overlay are **not yet verified**
+against the Wine/macOS + native Metal presentation path; successful DLL
+initialization does not by itself prove the F4 menu will display or function.
+The mod is third-party executable code; only load releases you trust.
+
+---
+
 ## Launch Arguments & Environment Variables
 
 ### CLI Arguments (`tools/macos/run.sh <subcommand> ...`)
