@@ -168,6 +168,14 @@ fn config() -> Option<&'static SnapConfig> {
 /// 0 = Idle, 1 = Warmup/Draining, 2 = Capturing, 3 = PendingDump (wait 1 frame
 /// so pipelined lists recorded during Phase 2 submit and finish on the GPU).
 static PHASE: AtomicU8 = AtomicU8::new(0);
+/// Prevent overlapping captures while a worker encodes the previous snapshot.
+static METAL_DUMPING: AtomicBool = AtomicBool::new(false);
+static PNG_WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+struct MetalDumpGuard;
+impl Drop for MetalDumpGuard {
+    fn drop(&mut self) { METAL_DUMPING.store(false, Ordering::Release); }
+}
 static SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
 static EMPTY_CAP_FRAMES: AtomicU8 = AtomicU8::new(0);
 static MFX_WAIT_PRESENTS: AtomicU8 = AtomicU8::new(0);
@@ -322,7 +330,7 @@ pub(crate) fn poll_trigger(frame: u64) {
     let Some(cfg) = config() else {
         return;
     };
-    if PHASE.load(Ordering::Relaxed) != 0 {
+    if PHASE.load(Ordering::Relaxed) != 0 || METAL_DUMPING.load(Ordering::Acquire) {
         return;
     }
     if cfg.auto_every > 0 && AUTO_NEXT_FRAME.load(Ordering::Relaxed) == 0 {
@@ -1058,15 +1066,19 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
 
     // 1. Download present texture + all recorded shadow maps on one sync stream.
     let mut late_readback_complete = true;
+    let mut late_missing = 0usize;
     let mut capture_errors = 0usize;
-    let mut late_downloads: Vec<(String, u32, u32, u32, PixFmt, usize, usize, Handle, *mut u8, bool)> = Vec::new();
+    let png_errors_before = PNG_WRITE_FAILURES.load(Ordering::Relaxed);
+    let mut late_downloads: Vec<(String, u32, u32, u32, PixFmt, usize, usize, Handle, SendPtr, bool)> = Vec::new();
     if let Some(m) = crate::metal::metal() {
         let mut s = Stream::default();
         let mut add_dl = |name: String, tex: &MetalTexture, is_present: bool| {
             let Some((pix_fmt, bpp)) = PixFmt::from_mtl(tex.format) else {
+                late_missing += 1;
                 return;
             };
             if tex.samples > 1 || tex.width == 0 || tex.height == 0 {
+                late_missing += 1;
                 return;
             }
             let slices = if is_present || tex.kind == crate::metal::texture::kind::THREE {
@@ -1078,13 +1090,16 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
             let slice_bytes = pitch.saturating_mul(u64::from(tex.height));
             let total = slice_bytes.saturating_mul(u64::from(slices));
             let Ok(total_usize) = usize::try_from(total) else {
+                late_missing += 1;
                 return;
             };
             if total_usize == 0 || total_usize > (128 << 20) {
+                late_missing += 1;
                 return;
             }
             let alloc = total_usize.next_multiple_of(65536);
             let Some(buf) = m.new_buffer_unzeroed(alloc) else {
+                late_missing += 1;
                 return;
             };
             for sl in 0..slices {
@@ -1110,12 +1125,14 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
                 pitch as usize,
                 slice_bytes as usize,
                 buf.handle,
-                buf.cpu as *mut u8,
+                SendPtr(buf.cpu as *mut u8),
                 is_present,
             ));
         };
         if let Some(pt) = present_tex {
             add_dl("present".to_owned(), pt, true);
+        } else {
+            late_missing += 1;
         }
         for (idx, sh) in taken.metal_shadows.iter().enumerate() {
             let name = format!(
@@ -1135,6 +1152,12 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         }
     }
 
+    // GPU readback submissions and serial waits above stay on the Present
+    // path. Only CPU decoding/compression and filesystem I/O move to the
+    // worker, so a later frame cannot overwrite the captured present texture.
+    METAL_DUMPING.store(true, Ordering::Release);
+    std::thread::spawn(move || {
+    let _dump_guard = MetalDumpGuard;
     // 2. Write present.png + shadow maps.
     let _ = writeln!(summary, "\n=== PRESENT & SHADOW MAPS ===");
     for (idx, sh) in taken.metal_shadows.iter().enumerate() {
@@ -1158,14 +1181,20 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         let total = slice_bytes * slices as usize;
         if late_readback_complete {
             // SAFETY: successful submit and serial wait; cpu spans total bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(cpu.cast_const(), total) };
+            let bytes = unsafe { std::slice::from_raw_parts(cpu.0.cast_const(), total) };
             let desc = save_texture_slices(&out_dir, &name, w, h, slices, pix_fmt, pitch, slice_bytes, bytes, is_present);
             let _ = writeln!(summary, "tex {name}: {desc}");
         } else {
             let _ = writeln!(summary, "tex {name}: READBACK_INCOMPLETE");
         }
         if let Some(m) = m_opt {
-            m.release(buf_h);
+            if late_readback_complete {
+                m.release(buf_h);
+            } else {
+                // A timed-out serial may still be writing this buffer.
+                // Retaining bounded diagnostic memory is safer than a UAF.
+                tracing::warn!(handle = buf_h, "MACBOX_SNAP: retaining incomplete late GPU readback");
+            }
         }
     }
 
@@ -1212,6 +1241,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         }
         tmp.resize(read_len, 0u8);
         if !crate::host::read_into(b.va as *const u8, &mut tmp[..read_len]) {
+            capture_errors += 1;
             let _ = writeln!(
                 summary,
                 "buf #{:02} {:016x} slot={} va={:#x} len={} READ_FAILED",
@@ -1236,14 +1266,15 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         }
     }
 
+    capture_errors += PNG_WRITE_FAILURES.load(Ordering::Relaxed).saturating_sub(png_errors_before) as usize;
     let skipped: usize = taken.metal_skips.values().sum();
     let capture_complete = !cfg.census_only && (!taken.calls.is_empty() || taken.mfx_claimed)
         && captured_inline > 0 && skipped == 0 && taken.mfx_missing == 0
         && (!cfg.mfx_boundary || taken.mfx_claimed)
-        && late_readback_complete && capture_errors == 0;
-    let _ = writeln!(summary, "capture_status={} skipped={} missing_mfx={} write_errors={} late_gpu_complete={}",
+        && late_readback_complete && late_missing == 0 && capture_errors == 0;
+    let _ = writeln!(summary, "capture_status={} skipped={} missing_mfx={} missing_late={} write_errors={} late_gpu_complete={}",
         if capture_complete { "complete" } else { "partial" },
-        skipped, taken.mfx_missing, capture_errors, late_readback_complete);
+        skipped, taken.mfx_missing, late_missing, capture_errors, late_readback_complete);
     if let Err(e) = std::fs::write(out_dir.join("summary.txt"), &summary) {
         tracing::warn!(error = %e, "MACBOX_SNAP: summary write failed; cannot signal completion");
         return;
@@ -1260,6 +1291,7 @@ pub(crate) fn on_metal_present(frame: u64, present_tex: Option<&Arc<MetalTexture
         bufs = taken.metal_bufs.len(),
         "MACBOX_SNAP: DONE"
     );
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2517,6 +2549,7 @@ fn write_png_rgb(path: &Path, w: u32, h: u32, rgb: &[u8]) {
     png_chunk(&mut png, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
     png_chunk(&mut png, b"IEND", &[]);
     if let Err(e) = std::fs::write(path, png) {
+        PNG_WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(error = %e, path = %path.display(), "MACBOX_SNAP: failed to write PNG");
     }
 }
