@@ -1637,10 +1637,58 @@ struct DirtyWork {
 /// frame, in turn.
 const CHECKS_PER_FRAME: usize = 64;
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
+/// Mark an unsuccessful GPU submission without taking any other locks.
+/// Once the next upload pass begins, live CPU-fed textures are invalidated
+/// and queued for refresh. The existing FIFO upload/descriptor submission
+/// path establishes ordering for the replacement commands.
+pub(crate) fn note_failed_submit() {
+    FAILED_SUBMIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    FAILED_SUBMIT_RECOVERY.store(true, Ordering::Release);
+}
+
+fn invalidate_after_failed_submit(t: &Arc<MetalTexture>) {
+    if t.target || t.gpu_written.load(Ordering::Acquire) || t.is_evicted() {
+        return;
+    }
+    {
+        let mut st = t.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.hashes.fill(0);
+        st.page_hashes.fill(0);
+    }
+    t.needs_mip_upload.store(true, Ordering::Release);
+    t.checked.store(u64::MAX, Ordering::Release);
+    enqueue_untried(t);
+}
+
+/// Called only on the upload-preparation side, not the Metal submit worker.
+/// A rejected command stream must never leave cached content hashes
+/// claiming that unsent texture data reached the GPU.
+pub(crate) fn recover_failed_submits() {
+    if !FAILED_SUBMIT_RECOVERY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let live: Vec<Arc<MetalTexture>> = {
+        let viewed = VIEWED.read().unwrap_or_else(|e| e.into_inner());
+        viewed.iter()
+            .filter(|e| e.tex.live_slots.load(Ordering::Acquire) > 0)
+            .map(|e| e.tex.clone())
+            .collect()
+    };
+    for t in live {
+        invalidate_after_failed_submit(&t);
+    }
+    RETRY_FAILED.store(true, Ordering::Release);
+}
+
 /// A staging/detile failure made a texture's previous content state
 /// unreliable. Force the next full frame scan to look at pending retries
 /// even when cached write-watch bits still report clean.
 static RETRY_FAILED: AtomicBool = AtomicBool::new(false);
+/// A Metal submit failure can discard commands *after* detiling has marked
+/// their source subresources current. Defer invalidation to the next upload
+/// pass so the submit worker never takes texture or descriptor locks.
+static FAILED_SUBMIT_RECOVERY: AtomicBool = AtomicBool::new(false);
+static FAILED_SUBMIT_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Bounded, monotonic, metadata-only graphics correctness diagnostics.
 static UNTRACKED_REBINDS: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_RETRY_BATCHES: AtomicU64 = AtomicU64::new(0);
@@ -1651,10 +1699,11 @@ static MIP_RECREATIONS: AtomicU64 = AtomicU64::new(0);
 /// pointers, pixels or captured memory are stored here.
 pub(crate) fn correctness_status() -> String {
     format!(
-        "untracked_rebinds={} failed_upload_batches={} failed_subresources={} finer_mip_remakes={}",
+        "untracked_rebinds={} failed_upload_batches={} failed_subresources={} failed_submits={} finer_mip_remakes={}",
         UNTRACKED_REBINDS.load(Ordering::Relaxed),
         UPLOAD_RETRY_BATCHES.load(Ordering::Relaxed),
         UPLOAD_RETRY_SUBS.load(Ordering::Relaxed),
+        FAILED_SUBMIT_COUNT.load(Ordering::Relaxed),
         MIP_RECREATIONS.load(Ordering::Relaxed),
     )
 }
@@ -5629,6 +5678,27 @@ mod tests {
             ..map(0, 700, 1)
         };
         assert!(candidates(&[plane, map(a, 990, 0)]).is_empty());
+    }
+
+    #[test]
+    fn rejected_submission_invalidates_texture_hashes_without_another_source_write() {
+        needs_bridge!("rejected_submission_invalidates_texture_hashes_without_another_source_write");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let (t, _mem) = follow_texture(128, 4, 1, false, 0, false);
+        {
+            let mut st = t.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.hashes = vec![4, 5, 6, 7];
+            st.page_hashes = vec![9; 2];
+        }
+        t.tried.store(true, Ordering::Release);
+        t.checked.store(40, Ordering::Release);
+        invalidate_after_failed_submit(&t);
+        assert_eq!(t.state.lock().unwrap_or_else(|e| e.into_inner()).hashes, [0, 0, 0, 0]);
+        assert!(t.state.lock().unwrap_or_else(|e| e.into_inner()).page_hashes.iter().all(|&h| h == 0));
+        assert!(t.needs_mip_upload.load(Ordering::Acquire));
+        assert!(queued(&t), "recovery must reach the existing upload queue");
+        test_done(&t);
+        fm::force(None);
     }
 
     #[test]
