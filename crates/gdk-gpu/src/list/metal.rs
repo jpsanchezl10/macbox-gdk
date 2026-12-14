@@ -3374,16 +3374,35 @@ impl Recording {
             if !matches!(u.kind, ResourceType::Srv | ResourceType::Uav) { continue; }
             let is_uav = matches!(u.kind, ResourceType::Uav);
             if !before && !is_uav { continue; }
-            // Only statically resolved texture descriptors have a trustworthy
-            // physical slot. Dynamic/bindless access needs a subsequent trace.
-            if u.root != RootType::Table || u.stride != 0 || u.dwords != 8 {
+            // Native FSSM metadata uses nonzero stride for dynamically
+            // indexed descriptor ranges. Capture the descriptor at the
+            // range's BASE offset as a *candidate* and explicitly report
+            // that dynamic shader indices were not observed. Treat dwords=4
+            // as a buffer descriptor, not an absent texture.
+            if u.dwords != 8 {
                 if before {
                     crate::snap::note_metal_io_binding(format!(
-                        "unresolved stage={phase} root={:?} kind={:?} slot={} stride={} dwords={} off={}",
+                        "non_texture_dependency stage={phase} root={:?} kind={:?} slot={} stride={} dwords={} off={}",
+                        u.root, u.kind, u.slot, u.stride, u.dwords, u.table_offset_dwords
+                    ), false);
+                }
+                continue;
+            }
+            if u.root != RootType::Table {
+                if before {
+                    crate::snap::note_metal_io_binding(format!(
+                        "unresolved_texture stage={phase} root={:?} kind={:?} slot={} stride={} dwords={} off={}",
                         u.root, u.kind, u.slot, u.stride, u.dwords, u.table_offset_dwords
                     ), true);
                 }
                 continue;
+            }
+            let dynamic_range = u.stride != 0;
+            if dynamic_range && before {
+                crate::snap::note_metal_io_binding(format!(
+                    "dynamic_texture_range root_slot={} kind={:?} off={} stride={} sampling=base_candidate_not_actual_gpu_index",
+                    u.slot, u.kind, u.table_offset_dwords, u.stride,
+                ), true);
             }
             let Some(Root::Table(table)) = self.roots[1].get(usize::from(u.slot)) else {
                 crate::snap::note_metal_io_binding(format!("{phase} unresolved_table root_slot={}", u.slot), true);
@@ -3427,12 +3446,19 @@ impl Recording {
             };
             let writer_hint = crate::snap::metal_io_writer_hint(tex.handle)
                 .unwrap_or_else(|| "unknown".to_owned());
-            let tag = format!("io-{phase}-{role}-s{index}-r{:x}", tex.resource_id);
+            // Tag dynamic-base evidence explicitly: it is not a verified
+            // resource accessed by every lane of this dispatch.
+            let tag = if dynamic_range {
+                format!("io-{phase}-{role}-candidate-s{index}-r{:x}", tex.resource_id)
+            } else {
+                format!("io-{phase}-{role}-s{index}-r{:x}", tex.resource_id)
+            };
             let captured = crate::snap::enqueue_metal_io_texture(
                 &mut self.current.stream, &tex, ord, hash, label, tag,
             );
             crate::snap::note_metal_io_binding(format!(
-                "{phase} {role} slot={index} desc_va={at:#x} {descriptor} gpu={gpu:#x} view={view:#x} meta={metadata:#x} stride={stride} slot_root={root:#x} physical_root={:#x} physical_id={:#x} size={}x{} layers={} fmt={} console_fmt={} mip_base={} usage={:#x} evicted={} written_frame={} remake_epoch={} recorded_compute_writer={} captured={captured}",
+                "{phase} {role} slot={index} dynamic_base_candidate={dynamic_range} range_stride={} desc_va={at:#x} {descriptor} gpu={gpu:#x} view={view:#x} meta={metadata:#x} stride={stride} slot_root={root:#x} physical_root={:#x} physical_id={:#x} size={}x{} layers={} fmt={} console_fmt={} mip_base={} usage={:#x} evicted={} written_frame={} remake_epoch={} recorded_compute_writer={} captured={captured}",
+                u.stride,
                 tex.handle, tex.resource_id, tex.width, tex.height, tex.depth_or_layers,
                 tex.format, tex.console_format, tex.base_mip, tex.usage, tex.is_evicted(),
                 tex.written.load(Ordering::Acquire),
