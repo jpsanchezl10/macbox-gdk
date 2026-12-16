@@ -195,6 +195,19 @@ for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DI
     fi
 done
 
+# Opt-in allocator investigation. No production change to caching, purging,
+# Metal, or game settings. A Wine-readable file is created for each run.
+if [ "${MACBOX_MEMORY_DIAG:-0}" = 1 ]; then
+    export MACBOX_DIAGNOSTICS=1
+    if [ -z "${MACBOX_MEMORY_TRACE:-}" ]; then
+        memory_dir="$HOME/Library/Logs/macbox-gdk/memory"
+        mkdir -p "$memory_dir"
+        MACBOX_MEMORY_TRACE="$(winpath "$memory_dir/$(date +%Y%m%d-%H%M%S)-$-heap.jsonl")"
+        export MACBOX_MEMORY_TRACE
+    fi
+    echo "macbox: allocator diagnostics enabled (5-second interval)"
+fi
+
 if [ "${MACBOX_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --release -p gdk-run --features diagnostics --target "$TARGET"
 else

@@ -247,6 +247,14 @@ pub mod heap_reports {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use copystat::{Counting, CountingAlloc};
+
+/// Outstanding Rust allocations (not Metal/Wine/native allocations).
+/// The global counting allocator is installed only in diagnostics builds.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn diagnostic_rust_heap_bytes() -> u64 {
+    use std::sync::atomic::Ordering;
+    copystat::HEAP_BYTES.load(Ordering::Relaxed)
+}
 #[cfg(windows)]
 pub use alias::{
     alias_region, committed as alias_committed, enabled as alias_buffers, unalias_region,

@@ -150,6 +150,9 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static ALLOC: gdk_gpu::Counting<mimalloc::MiMalloc> = gdk_gpu::Counting(mimalloc::MiMalloc);
 
+#[cfg(all(windows, feature = "diagnostics"))]
+mod memory_diagnostics;
+
 fn main() -> Result<()> {
     gdk_core::logging::init("info");
     // The audio recorder `run` starts for `MACBOX_AUDIO_CAPTURE`.
@@ -227,6 +230,9 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // Only explicit heap-tracing sessions start the sampler.
+            #[cfg(all(windows, feature = "diagnostics"))]
+            memory_diagnostics::start();
             // MACBOX_TITLE_ARGV=1: the title's argv is its exe and the
             // arguments after `--`, not MacBox's whole command line, for a
             // title that reads a switch from argv[1].
