@@ -202,7 +202,7 @@ if [ "${MACBOX_MEMORY_DIAG:-0}" = 1 ]; then
     if [ -z "${MACBOX_MEMORY_TRACE:-}" ]; then
         memory_dir="$HOME/Library/Logs/macbox-gdk/memory"
         mkdir -p "$memory_dir"
-        MACBOX_MEMORY_TRACE="$(winpath "$memory_dir/$(date +%Y%m%d-%H%M%S)-$-heap.jsonl")"
+        MACBOX_MEMORY_TRACE="$(winpath "$memory_dir/$(date +%Y%m%d-%H%M%S)-$$-heap.jsonl")"
         export MACBOX_MEMORY_TRACE
     fi
     echo "macbox: allocator diagnostics enabled (5-second interval)"
