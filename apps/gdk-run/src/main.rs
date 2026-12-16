@@ -5,6 +5,8 @@
 
 mod census;
 mod inspect;
+#[cfg(all(windows, feature = "memory-profile"))]
+mod memory_profile;
 mod replay;
 mod run;
 mod shader;
@@ -142,13 +144,17 @@ enum Console {
 /// Per-thread heap global allocator so shader translation, descriptor sync, and
 /// command recording threads do not contend on the system/Wine heap lock.
 #[cfg(not(all(windows, feature = "diagnostics")))]
-#[global_allocator]
+#[cfg_attr(not(all(windows, feature = "memory-profile")), global_allocator)]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Diagnostics: the heap bytes Rust code holds, for the statistics.
 #[cfg(all(windows, feature = "diagnostics"))]
-#[global_allocator]
+#[cfg_attr(not(all(windows, feature = "memory-profile")), global_allocator)]
 static ALLOC: gdk_gpu::Counting<mimalloc::MiMalloc> = gdk_gpu::Counting(mimalloc::MiMalloc);
+
+#[cfg(all(windows, feature = "memory-profile"))]
+#[global_allocator]
+static PROFILE: memory_profile::Profile = memory_profile::Profile::new();
 
 fn main() -> Result<()> {
     gdk_core::logging::init("info");
@@ -227,6 +233,8 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            #[cfg(all(windows, feature = "memory-profile"))]
+            PROFILE.start()?;
             // MACBOX_TITLE_ARGV=1: the title's argv is its exe and the
             // arguments after `--`, not MacBox's whole command line, for a
             // title that reads a switch from argv[1].

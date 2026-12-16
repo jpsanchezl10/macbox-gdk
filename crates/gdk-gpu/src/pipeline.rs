@@ -1489,7 +1489,8 @@ impl Prebuild {
 
     /// What a run lists the pipeline by (its early list).
     pub fn key(&self) -> String {
-        make::key(&self.shaders, self.graphics.as_deref())
+        let state = self.graphics.as_deref().map(host::GraphicsState::describe).unwrap_or_default();
+        make::key(&self.shaders, &state)
     }
 
     /// Its shaders and state as a diagnostics build logs them.

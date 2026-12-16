@@ -110,6 +110,17 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_KEYS_FILE=<path>` | Timed key presses read from a file in the `MACBOX_KEYS` format (commas or new lines). Each change to the file starts its timing again, so a script can drive a running title without focusing its window. |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
+| `MACBOX_MEMORY_PROFILE=1` | Build the runner with the `memory-profile` feature to measure Rust heap growth (adds overhead) |
+
+### Investigating RAM growth
+
+The macOS launcher defaults to `MIMALLOC_PAGE_MAX_RECLAIM=2`. This limits when a producer can take a shared page back into its thread-local queue on free. Otherwise pages emptied by a different thread can remain committed until the producer collects them. Set `MIMALLOC_PAGE_MAX_RECLAIM=-1` to compare with the previous unlimited behavior. The setting takes effect on process startup.
+
+Launch with `MACBOX_MEMORY_PROFILE=1 MACBOX_LOG=info ./macbox.sh`. Compare a stationary interval after loading, a trip through new areas and a second stationary interval. Keep the run log outside the repository. Before rebuilding, use `tools/macos/symbolize-profile.sh <log>` with the matching runner to resolve sampled frames to source lines.
+
+Every five seconds, `rust heap` reports outstanding Rust requests in bytes (`live`), grouped by size up to 8 KiB, 64 KiB, 512 KiB and above. Compare with mimalloc's `committed` bytes (`-1` if unavailable). The gap includes rounding, metadata and free space within committed pages. The HUD measures the whole process, including graphics and other allocations.
+
+The 20 largest sampled stacks appear as `rust site` lines. Each gives estimated live bytes and a sample count. Sampling starts at the run command, uses only runner frames and covers every request of at least 1 MiB. Smaller blocks are sampled by address. A rising `dropped` count means the bounded sample table lost records. The live byte counters are independent of sampling. Look for sustained growth across multiple reports, since a stack can represent an intentional cache or a temporary peak.
 
 ## Controllers & Keyboard/Mouse
 

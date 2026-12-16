@@ -5213,6 +5213,15 @@ pub(crate) fn test_done(t: &Arc<MetalTexture>) {
 mod tests {
     use super::*;
 
+    macro_rules! needs_bridge {
+        ($name:expr) => {
+            if super::super::metal().is_none() {
+                println!("SKIPPED {}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)", $name);
+                return;
+            }
+        };
+    }
+
     #[test]
     fn queued_texture_reenqueue_waits_for_drain_lock_and_is_not_lost() {
         needs_bridge!("queued_texture_reenqueue_waits_for_drain_lock_and_is_not_lost");
@@ -5515,7 +5524,7 @@ mod tests {
         let changed = sampled_sum(bytes.as_ptr() as usize, bytes.len());
         assert_ne!(baseline, changed, "unsampled offset must invalidate an untracked copy");
         bytes[255] = 0;
-        bytes[bytes.len() - 1] = 1;
+        *bytes.last_mut().unwrap() = 1;
         assert_ne!(baseline, sampled_sum(bytes.as_ptr() as usize, bytes.len()), "final byte must be included");
     }
 
@@ -6053,15 +6062,6 @@ mod tests {
     fn follow_done(t: &Arc<MetalTexture>) {
         test_done(t);
         fm::force(None);
-    }
-
-    macro_rules! needs_bridge {
-        ($name:expr) => {
-            if super::super::metal().is_none() {
-                println!("SKIPPED {}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)", $name);
-                return;
-            }
-        };
     }
 
     #[test]

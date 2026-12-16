@@ -11,6 +11,7 @@
 #
 # POSIX paths (/...) in arguments (before `--`) and MACBOX_* path variables
 # are converted to Wine Z:\... paths automatically.
+# MACBOX_MEMORY_PROFILE=1 samples live Rust allocations in the runner.
 # MACBOX_DIAGNOSTICS=1 builds with the diagnostics Cargo feature.
 # Like every variable set here, MACBOX_MUTE=1 (silence the title's audio,
 # for automated runs) reaches gdk-run.exe through Wine's environment.
@@ -183,6 +184,10 @@ d MACBOX_TEXTURE_BACK 1
 d MIMALLOC_PURGE_DELAY 0
 d MIMALLOC_PURGE_DECOMMITS 1
 d MIMALLOC_ARENA_EAGER_COMMIT 0
+# When a producer frees part of a full page, mimalloc can reclaim it into
+# that thread's queue. A consumer freeing the rest then has to wait for
+# the producer to collect. Limit this per size class while allowing reuse.
+d MIMALLOC_PAGE_MAX_RECLAIM 2
 # Pin deferred CPU-only XMem title commits in wired RAM via mlock (with a
 # hard host headroom cap) so macOS cannot compress or swap active game memory.
 d MACBOX_MLOCK_XMEM 1
@@ -195,11 +200,14 @@ for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DI
     fi
 done
 
+features=""
 if [ "${MACBOX_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p gdk-run --features diagnostics --target "$TARGET"
-else
-    cargo build --quiet --release -p gdk-run --target "$TARGET"
+    features=diagnostics
 fi
+if [ "${MACBOX_MEMORY_PROFILE:-0}" = 1 ]; then
+    features="$features memory-profile"
+fi
+cargo build --quiet --release -p gdk-run --features "$features" --target "$TARGET"
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
 

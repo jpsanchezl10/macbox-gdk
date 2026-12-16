@@ -63,12 +63,12 @@ impl Pending {
         graphics: Option<Box<GraphicsState>>,
         skip_hashes: &[String],
     ) -> Pending {
-        let key = key(&shaders, graphics.as_deref());
+        // Thousands of pipelines can outlive loading. Keep only the key once
+        // the creation log has consumed the same temporary description.
+        let state = graphics.as_deref().map(GraphicsState::describe).unwrap_or_default();
+        let key = key(&shaders, &state);
         #[cfg(feature = "diagnostics")]
-        log("created", &key, || {
-            let state = graphics.as_ref().map(|g| g.describe_cached()).unwrap_or_default();
-            format!("{shaders:?}\t{state}")
-        });
+        log("created", &key, || format!("{shaders:?}\t{state}"));
         let skipped_shader = super::skipped_shader(&shaders, skip_hashes).map(str::to_owned);
         let made = OnceLock::new();
         // Publish the completed result before the pipeline can be queued.
@@ -146,13 +146,13 @@ fn screen_pass(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> boo
 
 /// What identifies a title pipeline across runs: its shader containers
 /// and graphics state.
-pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
+pub(crate) fn key(shaders: &[Arc<Shader>], state: &str) -> String {
     let mut key = blake3::Hasher::new();
     for s in shaders {
         key.update(s.stage.as_bytes());
         key.update(s.hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe_cached()).unwrap_or_default().as_bytes());
+    key.update(state.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -618,6 +618,18 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_keeps_the_same_key_after_the_description_is_dropped() {
+        let graphics = Box::<GraphicsState>::default();
+        let state = graphics.describe();
+        let expected = blake3::hash(state.as_bytes()).to_hex()[..32].to_owned();
+        let pending = Pending::new(Vec::new(), Some(graphics), &[]);
+        assert_eq!(pending.key, expected);
+        assert_eq!(pending.graphics.as_ref().unwrap().describe(), state);
+        let compute = Pending::new(Vec::new(), None, &[]);
+        assert_eq!(compute.key, &blake3::hash(b"").to_hex()[..32]);
+    }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,
     /// once, unless a worker has taken it.
