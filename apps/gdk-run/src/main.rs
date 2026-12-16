@@ -156,6 +156,9 @@ static ALLOC: gdk_gpu::Counting<mimalloc::MiMalloc> = gdk_gpu::Counting(mimalloc
 #[global_allocator]
 static PROFILE: memory_profile::Profile = memory_profile::Profile::new();
 
+#[cfg(all(windows, feature = "diagnostics"))]
+mod memory_diagnostics;
+
 fn main() -> Result<()> {
     gdk_core::logging::init("info");
     // The audio recorder `run` starts for `MACBOX_AUDIO_CAPTURE`.
@@ -235,6 +238,9 @@ fn main() -> Result<()> {
         } => {
             #[cfg(all(windows, feature = "memory-profile"))]
             PROFILE.start()?;
+            // Only explicit heap-tracing sessions start the sampler.
+            #[cfg(all(windows, feature = "diagnostics"))]
+            memory_diagnostics::start();
             // MACBOX_TITLE_ARGV=1: the title's argv is its exe and the
             // arguments after `--`, not MacBox's whole command line, for a
             // title that reads a switch from argv[1].
