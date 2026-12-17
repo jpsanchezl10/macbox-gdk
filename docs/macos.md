@@ -122,6 +122,10 @@ Every five seconds, `rust heap` reports outstanding Rust requests in bytes (`liv
 
 The 20 largest sampled stacks appear as `rust site` lines. Each gives estimated live bytes and a sample count. Sampling starts at the run command, uses only runner frames and covers every request of at least 1 MiB. Smaller blocks are sampled by address. A rising `dropped` count means the bounded sample table lost records. The live byte counters are independent of sampling. Look for sustained growth across multiple reports, since a stack can represent an intentional cache or a temporary peak.
 
+With `MACBOX_MEMORY_DIAG=1`, each `heap` line in `~/Library/Logs/macbox-gdk/memory/*-heap.jsonl` also carries an `xtaskqueue` object with the task-queue threads: pool workers `created` and `retired` over the run, the current `starting`, `active` and `idle` workers, the `peak` live count, `queued` callbacks, the shared delay timer's `timer_threads` (at most 1), `timers_scheduled`, `timers_fired` and `timers_waiting`, and the `serialized_started` and `serialized_ended` port workers. Each thread gets its own mimalloc heap, so compare `created - retired` and `retired` with mimalloc's `theaps` and abandoned pages.
+
+Pool workers start only for a callback no idle or starting worker will take, with no cap, so a callback that waits on a later one always gets a thread. Workers beyond a warm set (the core count, 2 to 8) retire after 10 seconds idle. Delayed callbacks wait in one timer thread instead of a sleeping thread each.
+
 ## Controllers & Keyboard/Mouse
 
 ### PlayStation DualSense (PS5)

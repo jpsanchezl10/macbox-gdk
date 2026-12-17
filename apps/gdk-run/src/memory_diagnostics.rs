@@ -93,8 +93,11 @@ pub(super) fn start() {
                     .unwrap_or_default()
                     .as_millis();
                 let rust_live_bytes = gdk_gpu::diagnostic_rust_heap_bytes();
+                // Task-queue threads created, active, idle and retired: the
+                // count of mimalloc thread heaps follows thread churn.
+                let workers = gdk_hle::modules::xasync::worker_stats().to_json();
                 let line = format!(
-                    "{{\"event\":\"heap\",\"schema\":1,\"pid\":{pid},\"elapsed_ms\":{elapsed_ms},\"unix_ms\":{unix_ms},\"rust_live_bytes\":{rust_live_bytes},\"mimalloc\":{}}}",
+                    "{{\"event\":\"heap\",\"schema\":1,\"pid\":{pid},\"elapsed_ms\":{elapsed_ms},\"unix_ms\":{unix_ms},\"rust_live_bytes\":{rust_live_bytes},\"xtaskqueue\":{workers},\"mimalloc\":{}}}",
                     mimalloc.as_deref().unwrap_or("null")
                 );
                 if writeln!(file, "{line}")

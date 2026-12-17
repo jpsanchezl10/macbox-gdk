@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::lock;
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
@@ -108,6 +108,7 @@ impl Port {
             // The worker ends once it holds the last reference (every queue
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
+            SERIALIZED_STARTED.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
                 loop {
                     match worker.take(1000, || false) {
@@ -116,6 +117,7 @@ impl Port {
                         None => {}
                     }
                 }
+                SERIALIZED_ENDED.fetch_add(1, Ordering::Relaxed);
             });
         }
         port
@@ -124,7 +126,7 @@ impl Port {
     fn submit(&self, task: Task) {
         match self.mode {
             Mode::Immediate => task.run(false),
-            Mode::ThreadPool => POOL.submit(task),
+            Mode::ThreadPool => POOL.submit(Job::Callback(task)),
             Mode::Manual | Mode::Serialized => {
                 lock(&self.tasks).push_back(task);
                 self.ready.notify_one();
@@ -152,47 +154,366 @@ impl Port {
     }
 }
 
-/// The thread pool behind thread-pool ports: idle workers are reused, and a
-/// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
-struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<Task>, usize)>,
-    ready: Condvar,
+/// What a pool worker runs: a title callback queued on a thread-pool port,
+/// or a delayed callback whose delay is over that the timer hands over
+/// because delivering it runs title code (see [`Due::fire`]).
+enum Job {
+    Callback(Task),
+    Due(Due),
 }
 
-static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
-    ready: Condvar::new(),
-};
+impl Job {
+    fn run(self) {
+        match self {
+            Job::Callback(task) => task.run(false),
+            Job::Due(due) => due.deliver(),
+        }
+    }
+}
+
+/// The pool's bookkeeping: queued jobs, and every live worker in exactly
+/// one of three states.
+#[derive(Default)]
+struct PoolState {
+    jobs: VecDeque<Job>,
+    /// Spawned, not yet looking for a job.
+    starting: usize,
+    /// Waiting for a job.
+    idle: usize,
+    /// Running a job.
+    busy: usize,
+}
+
+impl PoolState {
+    fn live(&self) -> usize {
+        self.starting + self.idle + self.busy
+    }
+
+    /// After a job is queued: whether a worker must start for it. Every
+    /// queued job has a worker coming for it, an idle one (woken) or one
+    /// still starting; a new worker starts only when jobs outnumber those.
+    /// So a burst starts one worker per job nobody is coming for, and never
+    /// fewer: a callback that blocks until a later one runs is never left
+    /// without a thread, which is why there is no cap on workers.
+    fn wants_worker(&self) -> bool {
+        self.jobs.len() > self.idle + self.starting
+    }
+}
+
+/// Lifetime counts for the diagnostics (see [`worker_stats`]).
+#[derive(Default)]
+struct PoolCounters {
+    created: AtomicU64,
+    retired: AtomicU64,
+    spawn_failed: AtomicU64,
+    peak: AtomicUsize,
+}
+
+/// The thread pool behind thread-pool ports, demand-driven: a worker starts
+/// only for a job no idle or starting worker will take, and workers beyond
+/// `keep` retire after `idle_timeout` with nothing to run, so the threads a
+/// burst needed (and the allocator state each thread holds) go away once
+/// demand falls instead of living as long as the process.
+struct Pool {
+    state: Mutex<PoolState>,
+    ready: Condvar,
+    /// Workers kept warm however long they idle, so steady demand reuses
+    /// threads instead of starting and retiring them.
+    keep: usize,
+    idle_timeout: Duration,
+    counters: PoolCounters,
+}
+
+/// How long a surplus worker idles before it retires.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+static POOL: LazyLock<Pool> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    Pool::new(cores.clamp(2, 8), POOL_IDLE_TIMEOUT)
+});
 
 impl Pool {
-    fn submit(&'static self, task: Task) {
+    fn new(keep: usize, idle_timeout: Duration) -> Pool {
+        Pool {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            keep,
+            idle_timeout,
+            counters: PoolCounters::default(),
+        }
+    }
+
+    fn submit(&'static self, job: Job) {
         let mut state = lock(&self.state);
-        state.0.push_back(task);
-        if state.0.len() > state.1 {
-            std::thread::spawn(move || self.work());
-        } else {
+        state.jobs.push_back(job);
+        if !state.wants_worker() {
+            drop(state);
             self.ready.notify_one();
+            return;
+        }
+        state.starting += 1;
+        self.counters
+            .peak
+            .fetch_max(state.live(), Ordering::Relaxed);
+        drop(state);
+        let spawned = std::thread::Builder::new()
+            .name("xtaskqueue-worker".into())
+            .spawn(move || self.work());
+        match spawned {
+            Ok(_) => {
+                self.counters.created.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                // Out of threads: the job waits for a worker to free up.
+                tracing::error!("XTaskQueue: cannot start a pool worker: {error}");
+                self.counters.spawn_failed.fetch_add(1, Ordering::Relaxed);
+                lock(&self.state).starting -= 1;
+                self.ready.notify_one();
+            }
         }
     }
 
     fn work(&self) {
         let mut state = lock(&self.state);
+        state.starting -= 1;
         loop {
-            while state.0.is_empty() {
-                state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+            if let Some(job) = state.jobs.pop_front() {
+                state.busy += 1;
+                drop(state);
+                job.run();
+                state = lock(&self.state);
+                state.busy -= 1;
+                continue;
             }
-            let task = state.0.pop_front();
-            drop(state);
-            if let Some(task) = task {
-                task.run(false);
+            state.idle += 1;
+            let (guard, wait) = self
+                .ready
+                .wait_timeout(state, self.idle_timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            state.idle -= 1;
+            // Checked under the lock submissions take, so no job was counted
+            // on this worker: none is queued.
+            if wait.timed_out() && state.jobs.is_empty() && state.live() >= self.keep {
+                self.counters.retired.fetch_add(1, Ordering::Relaxed);
+                return;
             }
-            state = lock(&self.state);
         }
     }
+}
+
+/// A delayed callback waiting in the timer: the queue's `delayed` entry
+/// `id`, for `port`. Termination takes the entry, so a canceled callback is
+/// gone by the time its deadline comes.
+struct Due {
+    queue: Arc<Queue>,
+    port: u32,
+    id: u64,
+}
+
+impl Due {
+    /// On the timer thread, at the deadline. A port that only queues the
+    /// callback (manual, serialized, thread pool) with no monitor to call
+    /// gets it right here, in deadline order; otherwise delivering runs
+    /// title code, which may block, so a pool worker does it and the timer
+    /// keeps time for the other callbacks.
+    fn fire(self, pool: &'static Pool) {
+        let port = &self.queue.ports[self.port as usize];
+        let monitors = lock(&self.queue.monitors);
+        if port.mode == Mode::Immediate || !monitors.is_empty() {
+            drop(monitors);
+            pool.submit(Job::Due(self));
+            return;
+        }
+        // Gone if the queue was terminated meanwhile, which canceled it.
+        let task = lock(&self.queue.delayed).remove(&self.id);
+        if let Some(task) = task {
+            port.submit(task);
+        }
+    }
+
+    fn deliver(self) {
+        let task = lock(&self.queue.delayed).remove(&self.id);
+        if let Some(task) = task {
+            self.queue.deliver(self.port, task);
+        }
+    }
+}
+
+#[derive(Default)]
+struct TimerState {
+    /// By deadline, then submission.
+    due: BTreeMap<(Instant, u64), Due>,
+    /// Whether the timer thread was started.
+    running: bool,
+}
+
+/// One thread that waits out every delayed callback's delay, in place of a
+/// sleeping thread per callback. It starts with the first delayed callback
+/// and stays for the next.
+struct Timer {
+    pool: &'static Pool,
+    state: Mutex<TimerState>,
+    wake: Condvar,
+    threads: AtomicU64,
+    scheduled: AtomicU64,
+    fired: AtomicU64,
+}
+
+static TIMER: LazyLock<Timer> = LazyLock::new(|| Timer::new(&POOL));
+
+impl Timer {
+    fn new(pool: &'static Pool) -> Timer {
+        Timer {
+            pool,
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            threads: AtomicU64::new(0),
+            scheduled: AtomicU64::new(0),
+            fired: AtomicU64::new(0),
+        }
+    }
+
+    fn schedule(&'static self, delay: Duration, due: Due) {
+        let now = Instant::now();
+        // A delay too long to represent never ends.
+        let deadline = now
+            .checked_add(delay)
+            .unwrap_or(now + Duration::from_secs(u32::MAX.into()));
+        let key = (deadline, due.id);
+        let mut state = lock(&self.state);
+        state.due.insert(key, due);
+        self.scheduled.fetch_add(1, Ordering::Relaxed);
+        if !state.running {
+            let spawned = std::thread::Builder::new()
+                .name("xtaskqueue-timer".into())
+                .spawn(move || self.run());
+            match spawned {
+                Ok(_) => {
+                    state.running = true;
+                    self.threads.fetch_add(1, Ordering::Relaxed);
+                }
+                // Tried again with the next delayed callback.
+                Err(error) => tracing::error!("XTaskQueue: cannot start the timer: {error}"),
+            }
+        } else if state
+            .due
+            .first_key_value()
+            .is_some_and(|(first, _)| *first == key)
+        {
+            // A new earliest deadline: the timer waits for a later one.
+            self.wake.notify_one();
+        }
+    }
+
+    fn run(&self) {
+        let mut state = lock(&self.state);
+        loop {
+            let now = Instant::now();
+            let mut fired = Vec::new();
+            while let Some(entry) = state.due.first_entry() {
+                if entry.key().0 > now {
+                    break;
+                }
+                fired.push(entry.remove());
+            }
+            if !fired.is_empty() {
+                drop(state);
+                self.fired.fetch_add(fired.len() as u64, Ordering::Relaxed);
+                for due in fired {
+                    due.fire(self.pool);
+                }
+                state = lock(&self.state);
+                continue;
+            }
+            state = match state.due.first_key_value().map(|(key, _)| key.0) {
+                Some(deadline) => {
+                    self.wake
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.wake.wait(state).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+}
+
+/// Serialized ports started and ended (each has a worker of its own).
+static SERIALIZED_STARTED: AtomicU64 = AtomicU64::new(0);
+static SERIALIZED_ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// Thread counts behind the task queues, for the opt-in memory diagnostics.
+/// The pool's `starting`, `active` and `idle` add up to its live workers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerStats {
+    pub created: u64,
+    pub retired: u64,
+    pub spawn_failed: u64,
+    pub starting: usize,
+    pub active: usize,
+    pub idle: usize,
+    pub peak: usize,
+    pub queued: usize,
+    pub timer_threads: u64,
+    pub timers_scheduled: u64,
+    pub timers_fired: u64,
+    pub timers_waiting: usize,
+    pub serialized_started: u64,
+    pub serialized_ended: u64,
+}
+
+impl WorkerStats {
+    /// One JSON object, for a JSONL sample line.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"created\":{},\"retired\":{},\"spawn_failed\":{},\"starting\":{},\"active\":{},\"idle\":{},\"peak\":{},\"queued\":{},\"timer_threads\":{},\"timers_scheduled\":{},\"timers_fired\":{},\"timers_waiting\":{},\"serialized_started\":{},\"serialized_ended\":{}}}",
+            self.created,
+            self.retired,
+            self.spawn_failed,
+            self.starting,
+            self.active,
+            self.idle,
+            self.peak,
+            self.queued,
+            self.timer_threads,
+            self.timers_scheduled,
+            self.timers_fired,
+            self.timers_waiting,
+            self.serialized_started,
+            self.serialized_ended,
+        )
+    }
+}
+
+fn pool_stats(pool: &Pool, timer: &Timer) -> WorkerStats {
+    let (starting, active, idle, queued) = {
+        let state = lock(&pool.state);
+        (state.starting, state.busy, state.idle, state.jobs.len())
+    };
+    let timers_waiting = lock(&timer.state).due.len();
+    let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    WorkerStats {
+        created: count(&pool.counters.created),
+        retired: count(&pool.counters.retired),
+        spawn_failed: count(&pool.counters.spawn_failed),
+        starting,
+        active,
+        idle,
+        peak: pool.counters.peak.load(Ordering::Relaxed),
+        queued,
+        timer_threads: count(&timer.threads),
+        timers_scheduled: count(&timer.scheduled),
+        timers_fired: count(&timer.fired),
+        timers_waiting,
+        serialized_started: count(&SERIALIZED_STARTED),
+        serialized_ended: count(&SERIALIZED_ENDED),
+    }
+}
+
+/// The task queues' thread counts now.
+pub fn worker_stats() -> WorkerStats {
+    pool_stats(&POOL, &TIMER)
 }
 
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
@@ -217,6 +538,17 @@ impl Queue {
     }
 
     fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, task: Task) -> HRESULT {
+        self.submit_with(&TIMER, port, delay_ms, task)
+    }
+
+    /// [`Queue::submit`], with delayed callbacks waited out by `timer`.
+    fn submit_with(
+        self: &Arc<Self>,
+        timer: &'static Timer,
+        port: u32,
+        delay_ms: u32,
+        task: Task,
+    ) -> HRESULT {
         static NEXT_DELAYED: AtomicU64 = AtomicU64::new(0);
         if port > COMPLETION {
             return E_INVALIDARG;
@@ -238,15 +570,12 @@ impl Queue {
             }
             delayed.insert(id, task);
         }
-        let queue = self.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(delay_ms.into()));
-            // Gone if the queue was terminated meanwhile, which canceled it.
-            let task = lock(&queue.delayed).remove(&id);
-            if let Some(task) = task {
-                queue.deliver(port, task);
-            }
-        });
+        let due = Due {
+            queue: self.clone(),
+            port,
+            id,
+        };
+        timer.schedule(Duration::from_millis(delay_ms.into()), due);
         S_OK
     }
 
@@ -1791,5 +2120,267 @@ mod tests {
         assert_eq!(SEEN.load(Ordering::SeqCst), 1, "cleanup ran under the lock");
         assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
         *CLEANED.lock().unwrap() = None;
+    }
+
+    // Thread lifecycle: the pool and timer, each test with its own so the
+    // counts are its own.
+
+    fn leak<T>(value: T) -> &'static T {
+        Box::leak(Box::new(value))
+    }
+
+    /// Whether `done` came true within `secs`.
+    fn eventually(secs: u64, done: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        done()
+    }
+
+    /// Callbacks that hold their thread until opened.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+        ran: AtomicUsize,
+    }
+
+    impl Gate {
+        fn set(&self, open: bool) {
+            *lock(&self.open) = open;
+            self.opened.notify_all();
+        }
+
+        fn task(&'static self) -> Job {
+            extern "system" fn held(context: *mut c_void, _: bool) {
+                // SAFETY: a leaked `Gate`, from `task`.
+                let gate = unsafe { &*context.cast::<Gate>() };
+                let open = lock(&gate.open);
+                drop(gate.opened.wait_while(open, |open| !*open));
+                gate.ran.fetch_add(1, Ordering::SeqCst);
+            }
+            Job::Callback(Task::new((self as *const Gate).cast_mut().cast(), held))
+        }
+    }
+
+    fn live(pool: &Pool) -> (usize, usize, usize) {
+        let state = lock(&pool.state);
+        (state.starting, state.busy, state.idle)
+    }
+
+    #[test]
+    fn a_worker_still_starting_counts_for_a_queued_job() {
+        extern "system" fn nothing(_: *mut c_void, _: bool) {}
+        let job = || Job::Callback(Task::new(std::ptr::null_mut(), nothing));
+        let mut state = PoolState::default();
+        state.jobs.push_back(job());
+        assert!(state.wants_worker(), "nobody is coming for the job");
+        state.starting = 1;
+        state.jobs.push_back(job());
+        assert!(state.wants_worker(), "two jobs, one worker coming");
+        state.starting = 2;
+        // A busy worker finished and took both jobs before the two starting
+        // ones looked: they will take the next two, so no new worker.
+        state.jobs.clear();
+        state.jobs.push_back(job());
+        state.jobs.push_back(job());
+        assert!(!state.wants_worker());
+        // An idle worker covers a job too.
+        state.idle = 1;
+        state.jobs.push_back(job());
+        assert!(!state.wants_worker());
+        state.jobs.push_back(job());
+        assert!(state.wants_worker());
+    }
+
+    #[test]
+    fn a_second_burst_reuses_the_first_bursts_workers() {
+        let pool = leak(Pool::new(16, Duration::from_secs(60)));
+        let gate = leak(Gate::default());
+        for _ in 0..8 {
+            pool.submit(gate.task());
+        }
+        assert!(eventually(10, || live(pool) == (0, 8, 0)));
+        gate.set(true);
+        assert!(eventually(10, || live(pool) == (0, 0, 8)));
+        gate.set(false);
+        for _ in 0..8 {
+            pool.submit(gate.task());
+        }
+        assert!(eventually(10, || live(pool) == (0, 8, 0)));
+        gate.set(true);
+        assert!(eventually(10, || gate.ran.load(Ordering::SeqCst) == 16));
+        let stats = pool_stats(pool, leak(Timer::new(pool)));
+        assert_eq!(stats.created, 8, "the second burst started threads");
+        assert_eq!(stats.peak, 8);
+        assert_eq!(stats.retired, 0);
+    }
+
+    #[test]
+    fn surplus_idle_workers_retire_down_to_the_warm_ones() {
+        let pool = leak(Pool::new(2, Duration::from_millis(50)));
+        let gate = leak(Gate::default());
+        for _ in 0..6 {
+            pool.submit(gate.task());
+        }
+        assert!(eventually(10, || live(pool) == (0, 6, 0)));
+        gate.set(true);
+        assert!(
+            eventually(10, || live(pool) == (0, 0, 2)),
+            "{:?}",
+            live(pool)
+        );
+        let timer = leak(Timer::new(pool));
+        assert_eq!(pool_stats(pool, timer).retired, 4);
+        // The warm workers stay, and take new work without a new thread.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(live(pool), (0, 0, 2));
+        pool.submit(gate.task());
+        assert!(eventually(10, || gate.ran.load(Ordering::SeqCst) == 7));
+        assert_eq!(pool_stats(pool, timer).created, 6);
+    }
+
+    #[test]
+    fn callbacks_waiting_on_later_ones_always_get_a_thread() {
+        const CHAIN: usize = 32;
+        static DONE: [AtomicBool; CHAIN] = [const { AtomicBool::new(false) }; CHAIN];
+        /// Callback `i` finishes only after callback `i + 1` ran.
+        extern "system" fn waits_for_next(context: *mut c_void, _: bool) {
+            let i = context as usize;
+            if i + 1 < CHAIN {
+                let start = Instant::now();
+                while !DONE[i + 1].load(Ordering::SeqCst) {
+                    assert!(start.elapsed() < Duration::from_secs(10), "starved");
+                    std::thread::yield_now();
+                }
+            }
+            DONE[i].store(true, Ordering::SeqCst);
+        }
+        let pool = leak(Pool::new(0, Duration::from_millis(20)));
+        for i in 0..CHAIN {
+            pool.submit(Job::Callback(Task::new(i as *mut c_void, waits_for_next)));
+        }
+        assert!(eventually(20, || DONE[0].load(Ordering::SeqCst)));
+        // Then every one of them retires (none are kept warm).
+        assert!(eventually(10, || live(pool) == (0, 0, 0)));
+        let stats = pool_stats(pool, leak(Timer::new(pool)));
+        assert_eq!(stats.created, CHAIN as u64);
+        assert_eq!(stats.retired, CHAIN as u64);
+    }
+
+    static ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    extern "system" fn record(context: *mut c_void, canceled: bool) {
+        assert!(!canceled);
+        lock(&ORDER).push(context as usize);
+    }
+
+    #[test]
+    fn delayed_callbacks_share_one_timer_and_arrive_in_deadline_order() {
+        const COUNT: usize = 30;
+        let pool = leak(Pool::new(0, Duration::from_secs(60)));
+        let timer = leak(Timer::new(pool));
+        let queue = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        // Submitted latest deadline first; the last two share a delay.
+        for i in 0..COUNT {
+            let delay = (COUNT - i) as u32 * 10;
+            let task = Task::new(i as *mut c_void, record);
+            assert_eq!(queue.submit_with(timer, WORK, delay, task), S_OK);
+        }
+        let task = Task::new(COUNT as *mut c_void, record);
+        assert_eq!(queue.submit_with(timer, WORK, 10, task), S_OK);
+        let fired = || timer.fired.load(Ordering::SeqCst);
+        assert!(eventually(10, || fired() == COUNT as u64 + 1));
+        while let Some(task) = queue.ports[WORK as usize].take(0, || false) {
+            task.run(false);
+        }
+        let mut expected: Vec<usize> = (0..=COUNT).rev().collect();
+        // Equal delays: in submission order.
+        expected.swap(0, 1);
+        assert_eq!(*lock(&ORDER), expected);
+        let stats = pool_stats(pool, timer);
+        assert_eq!(stats.timer_threads, 1, "a thread per delay");
+        assert_eq!(stats.timers_scheduled, COUNT as u64 + 1);
+        // Queuing on a manual port runs no title code: no worker needed.
+        assert_eq!(stats.created, 0);
+        assert_eq!(stats.timers_waiting, 0);
+    }
+
+    #[test]
+    fn a_blocking_delayed_callback_does_not_hold_up_the_timer() {
+        static LATER_RAN: AtomicBool = AtomicBool::new(false);
+        static SAW_LATER: AtomicBool = AtomicBool::new(false);
+        extern "system" fn waits(_: *mut c_void, _: bool) {
+            let start = Instant::now();
+            while !LATER_RAN.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            SAW_LATER.store(LATER_RAN.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        extern "system" fn later(_: *mut c_void, _: bool) {
+            LATER_RAN.store(true, Ordering::SeqCst);
+        }
+        let pool = leak(Pool::new(0, Duration::from_secs(60)));
+        let timer = leak(Timer::new(pool));
+        // Immediate ports run the callback in whoever delivers it.
+        let queue = Queue::new([Port::new(Mode::Immediate), Port::new(Mode::Immediate)]);
+        let none = std::ptr::null_mut();
+        assert_eq!(
+            queue.submit_with(timer, WORK, 5, Task::new(none, waits)),
+            S_OK
+        );
+        assert_eq!(
+            queue.submit_with(timer, WORK, 40, Task::new(none, later)),
+            S_OK
+        );
+        assert!(eventually(10, || SAW_LATER.load(Ordering::SeqCst)));
+        assert_eq!(pool_stats(pool, timer).timer_threads, 1);
+    }
+
+    #[test]
+    fn a_terminated_queues_delayed_callback_is_not_delivered_at_its_deadline() {
+        static RUNS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        extern "system" fn noted(_: *mut c_void, canceled: bool) {
+            lock(&RUNS).push(canceled);
+        }
+        let pool = leak(Pool::new(0, Duration::from_secs(60)));
+        let timer = leak(Timer::new(pool));
+        let queue = Queue::new([Port::new(Mode::ThreadPool), Port::new(Mode::ThreadPool)]);
+        let none = std::ptr::null_mut();
+        assert_eq!(
+            queue.submit_with(timer, WORK, 30, Task::new(none, noted)),
+            S_OK
+        );
+        let handle = Arc::into_raw(queue.clone());
+        assert_eq!(XTaskQueueTerminate(handle, true, none, None), S_OK);
+        assert_eq!(*lock(&RUNS), [true]);
+        assert!(eventually(10, || timer.fired.load(Ordering::SeqCst) == 1));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*lock(&RUNS), [true], "delivered after it was canceled");
+        // Refused once terminated, before reaching the timer.
+        assert_eq!(
+            queue.submit_with(timer, WORK, 1, Task::new(none, noted)),
+            E_ABORT
+        );
+        assert_eq!(timer.scheduled.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(handle);
+    }
+
+    #[test]
+    fn worker_stats_are_one_json_object() {
+        let stats = WorkerStats {
+            created: 3,
+            active: 1,
+            ..WorkerStats::default()
+        };
+        let json = stats.to_json();
+        assert!(json.starts_with("{\"created\":3,"));
+        assert!(json.contains("\"active\":1,"));
+        assert!(json.ends_with('}') && !json.contains(char::is_whitespace));
+        // The process-wide counts are readable at any time.
+        let _ = worker_stats();
     }
 }
