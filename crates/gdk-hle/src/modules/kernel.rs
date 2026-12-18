@@ -278,7 +278,8 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
-/// reports the crash first; the title still gets its own back.
+/// reports the crash first; the title still gets its own back. Unless that
+/// resumes the faulting code, the process then ends, as on Windows.
 static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
@@ -287,8 +288,9 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 }
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
+    const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
     host::report_unhandled(info);
-    match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
+    let title = match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
             type Filter = extern "system" fn(*const c_void) -> i32;
@@ -296,7 +298,11 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
             let filter: Filter = unsafe { std::mem::transmute(filter) };
             filter(info)
         }
+    };
+    if title == EXCEPTION_CONTINUE_EXECUTION {
+        return title;
     }
+    host::end_unhandled(info)
 }
 
 /// See [`exit`]; only the current process is logged.
@@ -605,6 +611,11 @@ mod host {
         unsafe { gdk_loader::report_unhandled(info.cast()) };
     }
 
+    pub(super) fn end_unhandled(info: *const c_void) -> ! {
+        // SAFETY: as above.
+        unsafe { gdk_loader::end_unhandled(info.cast()) }
+    }
+
     pub(super) fn note_title_output(line: &str) {
         gdk_loader::note_title_output(line);
     }
@@ -709,6 +720,10 @@ mod host {
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
 
     pub(super) fn report_unhandled(_: *const c_void) {}
+
+    pub(super) fn end_unhandled(_: *const c_void) -> ! {
+        std::process::abort()
+    }
 
     pub(super) fn note_title_output(_: &str) {}
 

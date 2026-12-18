@@ -444,6 +444,26 @@ fn load_shvi_core(base: usize, size: u64, exe: &Path) {
         return;
     }
 
+    // The core reads the current fiber inline from `gs:[0x20]`, which on
+    // Wine for macOS is not the thread's: its first script would switch to a
+    // fiber that is not there. Nothing of it runs until the call below.
+    // SAFETY: the module is loaded, and none of its threads runs that code.
+    match unsafe { gdk_loader::redirect_fiber_reads(module as usize) } {
+        Ok(0) => {}
+        Ok(patched) => eprintln!("MacBox ScriptHook VI: redirected {patched} current-fiber read(s)"),
+        Err(error) => {
+            eprintln!("MacBox ScriptHook VI: cannot redirect its fiber reads ({error:#}); starting title without mods");
+            return;
+        }
+    }
+
+    // Its overlay finds the D3D12 and DXGI code it draws with by creating
+    // a device on the WARP adapter, which D3DMetal does not offer.
+    match provide_warp_adapter() {
+        Ok(()) => {}
+        Err(error) => eprintln!("MacBox ScriptHook VI: no stand-in WARP adapter ({error}); its menu will not draw"),
+    }
+
     // ScriptHook VI's documented VIctory-compatible hosted-start ABI.
     // SAFETY: the module remains loaded and the exported name is terminated.
     let export = unsafe {
@@ -477,6 +497,115 @@ fn load_shvi_core(base: usize, size: u64, exe: &Path) {
             "MacBox ScriptHook VI: hosted startup refused with code {code}; title will still run"
         );
     }
+}
+
+/// Makes `IDXGIFactory4::EnumWarpAdapter`, which D3DMetal answers with
+/// `DXGI_ERROR_UNSUPPORTED`, yield the first hardware adapter instead. The
+/// method's slot is shared by every factory of the process, so factories
+/// created later, by anyone, answer the same way. Nothing else changes.
+#[cfg(windows)]
+fn provide_warp_adapter() -> Result<(), String> {
+    use std::ffi::c_void;
+
+    type Raw = *mut c_void;
+    type QueryInterface = unsafe extern "system" fn(Raw, *const [u8; 16], *mut Raw) -> i32;
+    type Release = unsafe extern "system" fn(Raw) -> u32;
+    type EnumAdapters1 = unsafe extern "system" fn(Raw, u32, *mut Raw) -> i32;
+    type EnumWarpAdapter = unsafe extern "system" fn(Raw, *const [u8; 16], *mut Raw) -> i32;
+    // Vtable slots, counted from IUnknown: IDXGIFactory1::EnumAdapters1 and
+    // IDXGIFactory4::EnumWarpAdapter.
+    const ENUM_ADAPTERS1: usize = 12;
+    const ENUM_WARP_ADAPTER: usize = 27;
+    // IID_IDXGIFactory4: 1bc6ea02-ef36-464f-bf0c-21ca39e5168a.
+    const IID_FACTORY4: [u8; 16] = [
+        0x02, 0xea, 0xc6, 0x1b, 0x36, 0xef, 0x4f, 0x46, 0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a,
+    ];
+    const PAGE_READWRITE: u32 = 0x04;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> Raw;
+        fn GetProcAddress(module: Raw, name: *const u8) -> Raw;
+        fn VirtualProtect(at: Raw, size: usize, protect: u32, old: *mut u32) -> i32;
+    }
+
+    /// The vtable entry `slot` of the COM object `this`.
+    unsafe fn method(this: Raw, slot: usize) -> *mut usize {
+        // SAFETY: (caller) `this` is a COM object with at least `slot + 1` methods.
+        unsafe { (*(this as *const *mut usize)).add(slot) }
+    }
+
+    unsafe extern "system" fn first_adapter(this: Raw, riid: *const [u8; 16], out: *mut Raw) -> i32 {
+        // SAFETY: `this` is a DXGI factory (this is one of its methods), so
+        // EnumAdapters1 is in its table; the adapter is released after the
+        // query took its own reference for the caller.
+        unsafe {
+            let mut adapter: Raw = std::ptr::null_mut();
+            let enum1: EnumAdapters1 = std::mem::transmute(*method(this, ENUM_ADAPTERS1));
+            let hr = enum1(this, 0, &mut adapter);
+            if hr < 0 {
+                return hr;
+            }
+            let query: QueryInterface = std::mem::transmute(*method(adapter, 0));
+            let hr = query(adapter, riid, out);
+            let release: Release = std::mem::transmute(*method(adapter, 2));
+            release(adapter);
+            hr
+        }
+    }
+
+    let dxgi: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+    // SAFETY: a NUL-terminated name; the library stays loaded for good.
+    let module = unsafe { LoadLibraryW(dxgi.as_ptr()) };
+    if module.is_null() {
+        return Err("dxgi.dll did not load".into());
+    }
+    // SAFETY: the export's documented signature.
+    let create = unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr().cast()) };
+    if create.is_null() {
+        return Err("dxgi.dll has no CreateDXGIFactory1".into());
+    }
+    let create: unsafe extern "system" fn(*const [u8; 16], *mut Raw) -> i32 =
+        unsafe { std::mem::transmute(create) };
+    let mut factory: Raw = std::ptr::null_mut();
+    // SAFETY: as documented; a factory comes back on success.
+    let hr = unsafe { create(&IID_FACTORY4, &mut factory) };
+    if hr < 0 || factory.is_null() {
+        return Err(format!("CreateDXGIFactory1(IDXGIFactory4) failed: {hr:#010x}"));
+    }
+    // SAFETY: an IDXGIFactory4 has EnumWarpAdapter at its slot. Before
+    // writing it, the current method is asked: a WARP adapter that is there
+    // is kept.
+    let result = unsafe {
+        let slot = method(factory, ENUM_WARP_ADAPTER);
+        let current: EnumWarpAdapter = std::mem::transmute(*slot);
+        let mut adapter: Raw = std::ptr::null_mut();
+        // IID_IDXGIAdapter: 2411e7e1-12ac-4ccf-bd14-9798e8534dc0.
+        let iid_adapter = [
+            0xe1, 0xe7, 0x11, 0x24, 0xac, 0x12, 0xcf, 0x4c, 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0,
+        ];
+        if current(factory, &iid_adapter, &mut adapter) >= 0 && !adapter.is_null() {
+            let release: Release = std::mem::transmute(*method(adapter, 2));
+            release(adapter);
+            Ok(())
+        } else {
+            let mut old = 0;
+            if VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old) == 0 {
+                Err(format!("VirtualProtect failed: {}", std::io::Error::last_os_error()))
+            } else {
+                *slot = first_adapter as usize;
+                VirtualProtect(slot.cast(), 8, old, &mut old);
+                eprintln!("MacBox ScriptHook VI: EnumWarpAdapter now yields the first adapter");
+                Ok(())
+            }
+        }
+    };
+    // SAFETY: our reference to the factory.
+    unsafe {
+        let release: Release = std::mem::transmute(*method(factory, 2));
+        release(factory);
+    }
+    result
 }
 
 #[cfg(windows)]

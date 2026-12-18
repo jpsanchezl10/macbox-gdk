@@ -11,6 +11,7 @@
 
 pub mod bcpack;
 pub mod extents;
+mod helper;
 pub mod pagetable;
 pub mod texture;
 pub mod xma;

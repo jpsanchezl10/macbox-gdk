@@ -63,3 +63,61 @@ fn first_chance_breakpoint_logging() {
         }
     }
 }
+
+use windows_sys::Win32::System::Threading::{ConvertThreadToFiber, CreateFiber, SwitchToFiber};
+
+const TEST_UNHANDLED: &str = "MACBOX_TEST_UNHANDLED";
+
+/// An access violation nothing handles, on a fiber of a side thread, ends
+/// the process with its code, as on Windows, instead of leaving the rest of
+/// the process running.
+#[test]
+fn an_unhandled_fault_ends_the_process() {
+    if let Some(log) = std::env::var_os(TEST_UNHANDLED) {
+        gdk_loader::log_crashes_to(PathBuf::from(log));
+        gdk_loader::report_crashes();
+        // As a script host does: the fault is on a fiber of a side thread.
+        std::thread::spawn(|| {
+            unsafe extern "system" fn fault(_: *mut std::ffi::c_void) {
+                // SAFETY: none: the fault is the point of this child process.
+                unsafe { std::ptr::read_volatile(0x900 as *const u64) };
+            }
+            // SAFETY: the thread becomes a fiber and switches to a new one.
+            unsafe {
+                ConvertThreadToFiber(std::ptr::null_mut());
+                SwitchToFiber(CreateFiber(0, Some(fault), std::ptr::null_mut()));
+            }
+        });
+        // Main would go on for good if only the faulting thread ended.
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        println!("STILL RUNNING");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("unhandled.log");
+    let started = std::time::Instant::now();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_unhandled_fault_ends_the_process",
+            "--nocapture",
+        ])
+        .env(TEST_UNHANDLED, &log)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("STILL RUNNING"), "{stdout}\n{stderr}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(
+        output.status.code().map(|c| c as u32),
+        Some(0xC000_0005),
+        "{stderr}"
+    );
+    let report = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        report.contains("unhandled exception 0xc0000005"),
+        "{report}"
+    );
+}
