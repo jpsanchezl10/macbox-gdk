@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
 const LOAD_LEN: usize = 9;
-const THUNK_SIZE: usize = 32;
+pub(crate) const THUNK_SIZE: usize = 32;
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
@@ -76,6 +76,13 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
 /// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
 fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+    patch_gs_loads(code, at, 0x58, thunks)
+}
+
+/// Rewrites each `mov r64, gs:[slot]` in `code` (at address `at`) as
+/// `call thunks + r * THUNK_SIZE; nop4`, a thunk per register that leaves
+/// the flags alone. `thunks` must be within 2 GiB of `code`.
+pub(crate) fn patch_gs_loads(code: &mut [u8], at: usize, slot: u8, thunks: usize) -> usize {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
@@ -89,7 +96,7 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             && (rex == 0x48 || rex == 0x4C)
             && c[2] == 0x8B
             && c[3] & 0xC7 == 0x04
-            && c[4..] == [0x25, 0x58, 0, 0, 0]
+            && c[4..] == [0x25, slot, 0, 0, 0]
             && reg != 4
         {
             let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;

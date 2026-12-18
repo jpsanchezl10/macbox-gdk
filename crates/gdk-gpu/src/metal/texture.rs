@@ -485,6 +485,17 @@ fn target_candidates(
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal, and,
 /// once render targets are over their own budget, those [`target_candidates`]
 /// names, releasing theirs in `rt_heaps`.
+/// Counters for the stats line (`MACBOX_METAL_STATS`): sampled textures
+/// evicted (and their bytes), sweeps that ran under memory pressure, evicted
+/// textures made again later, and capped textures remade at a finer mip.
+static EVICTED_COUNT: AtomicU64 = AtomicU64::new(0);
+static EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_SWEEPS: AtomicU64 = AtomicU64::new(0);
+static REMADE_AFTER_EVICT: AtomicU64 = AtomicU64::new(0);
+static PROMOTED: AtomicU64 = AtomicU64::new(0);
+/// Keys of sampled textures evicted, to count the ones made again.
+static EVICTED_KEYS: Mutex<Option<std::collections::HashSet<(MemoryKey, u64)>>> = Mutex::new(None);
+
 pub(crate) fn evict_unused(frame: u64) {
     // Size the texture cache budget from both the emulated console's memory
     // footprint and the host GPU's recommended working set: large enough to
@@ -589,6 +600,9 @@ pub(crate) fn evict_unused(frame: u64) {
         let want_target = tb > target_high || periodic_target_sweep;
         if !want_non_target && !want_target {
             return;
+        }
+        if pressure {
+            PRESSURE_SWEEPS.fetch_add(1, Ordering::Relaxed);
         }
         let min_age: u64 = if unused_cap > 0 {
             30
@@ -734,6 +748,16 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         if evicted_b > 0 {
             TOTAL_TEX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(evicted_b))).ok();
+        }
+        if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") && !evicted.is_empty() {
+            EVICTED_COUNT.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+            EVICTED_BYTES.fetch_add(evicted_b, Ordering::Relaxed);
+            let mut keys = EVICTED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            let keys = keys.get_or_insert_with(Default::default);
+            if keys.len() > 1 << 20 {
+                keys.clear();
+            }
+            keys.extend(to_evict.iter().map(|&(_, k, _)| k));
         }
         if !evicted_trackers.is_empty() {
             enqueue_pending_detach(evicted_trackers);
@@ -894,8 +918,13 @@ pub(crate) fn debug_stats() -> String {
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M trimmed={trimmed_cnt}({}M)) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
-        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, trimmed_saved_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M trimmed={trimmed_cnt}({}M)) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade} evicted={}({}M) pressure_sweeps={} remade_after_evict={} promoted={}",
+        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, trimmed_saved_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20,
+        EVICTED_COUNT.load(Ordering::Relaxed),
+        EVICTED_BYTES.load(Ordering::Relaxed) >> 20,
+        PRESSURE_SWEEPS.load(Ordering::Relaxed),
+        REMADE_AFTER_EVICT.load(Ordering::Relaxed),
+        PROMOTED.load(Ordering::Relaxed),
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -2433,6 +2462,13 @@ fn max_tex_dim() -> u64 {
     })
 }
 
+/// `MACBOX_METAL_NO_PROMOTE=1` (diagnostic): a texture made without its
+/// finest mips is never remade with them.
+fn no_promotion() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("MACBOX_METAL_NO_PROMOTE").is_some_and(|v| v == "1"))
+}
+
 fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
     let cap = max_tex_dim();
     // Leave low-mip UI / loading-screen art (mips <= 4) crisp while capping
@@ -2452,7 +2488,7 @@ fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32
 }
 
 fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
-    if t.base_mip == 0 {
+    if t.base_mip == 0 || no_promotion() {
         return false;
     }
     let cap_mip = cap_mip_for_dims(u64::from(t.width), u64::from(t.height), t.mips, format::compressed(t.format));
@@ -2521,6 +2557,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
             }
             return Some(t.clone());
         }
+        if needed & !t.usage == 0 {
+            PROMOTED.fetch_add(1, Ordering::Relaxed);
+        }
         more = t.usage;
         eff_min_mip = eff_min_mip.min(t.srv_base_mip);
     }
@@ -2556,6 +2595,11 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
         // `MetalHeap::slot_locks`, so remade textures drop safely once no slot
         // or in-flight command buffer holds them.
     } else {
+        if let Some(keys) = EVICTED_KEYS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && keys.remove(&key)
+        {
+            REMADE_AFTER_EVICT.fetch_add(1, Ordering::Relaxed);
+        }
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::default).entry(memory).or_default().push(key);
     }

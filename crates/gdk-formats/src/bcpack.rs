@@ -14,6 +14,8 @@
 
 use std::fmt;
 
+use crate::helper::Helpers;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -377,58 +379,49 @@ fn decode_with(
     for _ in 0..CHUNKS_IN_FLIGHT {
         let _ = free_tx.send(vec![0u8; chunk * stride]);
     }
-    std::thread::scope(|scope| {
-        let lanes = std::thread::Builder::new()
-            .name("bcpack lanes".into())
-            .spawn_scoped(scope, move || {
-                let mut records = free_rx.recv().unwrap_or_default();
-                run_lanes(
-                    tables,
-                    widths,
-                    per,
-                    blocks,
-                    src,
-                    chunk,
-                    &mut records,
-                    |records, n| {
-                        // The rebuild failed and hung up: stop decoding.
-                        let Ok(fresh) = free_rx.recv() else {
-                            return Ok(false);
-                        };
-                        let filled = std::mem::replace(records, fresh);
-                        Ok(full_tx.send((filled, n)).is_ok())
-                    },
-                )
-            });
-        let lanes = match lanes {
-            Ok(handle) => handle,
-            // No thread to be had: decode here (the channels hold the buffers).
-            Err(_) => return Err(None),
-        };
-        let mut first = 0;
-        let mut rebuilt = Ok(());
-        for (records, n) in full_rx.iter() {
-            if rebuilt.is_ok() {
+    /// Kept between streams: a title unpacks many a second.
+    static LANES: Helpers = Helpers::new("bcpack lanes");
+    let decoded = LANES.beside(
+        move || {
+            let mut records = free_rx.recv().unwrap_or_default();
+            run_lanes(
+                tables,
+                widths,
+                per,
+                blocks,
+                src,
+                chunk,
+                &mut records,
+                |records, n| {
+                    // The rebuild failed and hung up: stop decoding.
+                    let Ok(fresh) = free_rx.recv() else {
+                        return Ok(false);
+                    };
+                    let filled = std::mem::replace(records, fresh);
+                    Ok(full_tx.send((filled, n)).is_ok())
+                },
+            )
+        },
+        // Owns its channel ends, so the lanes stop when it ends early.
+        || {
+            let (full_rx, free_tx) = (full_rx, free_tx);
+            let mut first = 0;
+            for (records, n) in full_rx.iter() {
                 let out = &mut dst[first * block..(first + n) * block];
-                rebuilt = rebuild.run(first, &records[..n * stride], out);
+                rebuild.run(first, &records[..n * stride], out)?;
                 first += n;
+                let _ = free_tx.send(records);
             }
-            if rebuilt.is_err() {
-                break;
-            }
-            let _ = free_tx.send(records);
-        }
-        drop(free_tx);
-        drop(full_rx);
-        let decoded = lanes
-            .join()
-            .unwrap_or(Err(Error("the lane thread panicked")));
-        decoded.and(rebuilt).map_err(Some)
-    })
-    .or_else(|e| match e {
-        Some(e) => Err(e),
+            Ok(())
+        },
+    );
+    match decoded {
+        Some((lanes, rebuilt)) => lanes
+            .unwrap_or(Err(Error("the lane thread panicked")))
+            .and(rebuilt),
+        // No thread to be had: decode here.
         None => decode_with(bc, src, dst, tables, false),
-    })
+    }
 }
 
 /// Lane widths and symbols per lane and block of a BC format (1, 3-7).

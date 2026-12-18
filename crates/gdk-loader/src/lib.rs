@@ -42,6 +42,8 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+mod fiber;
+#[cfg(windows)]
 mod clzero;
 #[cfg(windows)]
 pub use clzero::{host_supports_clzero, translate_clear_loops, translate_clear_loops_in_image};
@@ -57,10 +59,12 @@ pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, on_fatal_exit,
-    report_crashes, report_unhandled,
+    end_unhandled, report_crashes, report_unhandled,
 };
 #[cfg(windows)]
 pub use patch::patch_code;
+#[cfg(windows)]
+pub use fiber::redirect_fiber_reads;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]

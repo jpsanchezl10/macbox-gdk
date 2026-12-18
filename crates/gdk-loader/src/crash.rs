@@ -385,8 +385,10 @@ pub fn report_crashes() {
     });
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
-        unsafe { report_unhandled(info) };
-        EXCEPTION_CONTINUE_SEARCH
+        unsafe {
+            report_unhandled(info);
+            end_unhandled(info)
+        }
     }
     LOG_FIRST_CHANCE_BREAKPOINTS.store(
         cfg!(feature = "diagnostics")
@@ -914,14 +916,35 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
-/// to end the process, and appends it to the crash log.
+/// to end the process, and appends it to the crash log. The process goes
+/// on until [`end_unhandled`]: the title's own filter may still take it.
 ///
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+}
+
+/// Ends the process after an exception no handler took, as Windows does,
+/// with its code as the exit code. Without this, only the thread that
+/// faulted ends (or a fiber spins on), and the title is left without a
+/// GPU, showing its last frame.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+pub unsafe fn end_unhandled(info: *const EXCEPTION_POINTERS) -> ! {
+    // SAFETY: as above.
+    let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode } as u32;
     run_fatal_exit_hook();
+    // SAFETY: ends this process.
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            code,
+        )
+    };
+    unreachable!("TerminateProcess returned for the current process")
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
